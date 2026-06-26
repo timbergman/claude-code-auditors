@@ -1,0 +1,83 @@
+{
+  "_comment": "Drift detector manifest. Copy this to ~/.claude/drift-manifest.json and fill it in. Each pair: live = live filesystem path (~ supported); source = path to the source-controlled copy (absolute or relative to source_root in audit-config.toml); readme = README to receive a '## Drift log' entry on sync (optional); label = human name used in logs.",
+  "pairs": [
+    {
+      "label": "_audit_common.py",
+      "live": "~/.claude/hooks/_audit_common.py",
+      "source": "hooks/_audit_common.py",
+      "readme": "README.md"
+    },
+    {
+      "label": "sycophancy-auditor.py",
+      "live": "~/.claude/hooks/sycophancy-auditor.py",
+      "source": "hooks/sycophancy-auditor.py",
+      "readme": "README.md"
+    },
+    {
+      "label": "escalation-auditor.py",
+      "live": "~/.claude/hooks/escalation-auditor.py",
+      "source": "hooks/escalation-auditor.py",
+      "readme": "README.md"
+    },
+    {
+      "label": "blind-compliance-sentinel.py",
+      "live": "~/.claude/hooks/blind-compliance-sentinel.py",
+      "source": "hooks/blind-compliance-sentinel.py",
+      "readme": "README.md"
+    },
+    {
+      "label": "bash-sentinel.py",
+      "live": "~/.claude/hooks/bash-sentinel.py",
+      "source": "hooks/bash-sentinel.py",
+      "readme": "README.md"
+    },
+    {
+      "label": "model-change-rebaseline.py",
+      "live": "~/.claude/hooks/model-change-rebaseline.py",
+      "source": "hooks/model-change-rebaseline.py",
+      "readme": "README.md"
+    },
+    {
+      "label": "iterm-stop-color.py",
+      "live": "~/.claude/hooks/iterm-stop-color.py",
+      "source": "hooks/iterm-stop-color.py",
+      "readme": "README.md"
+    },
+    {
+      "label": "iterm-session-color.sh",
+      "live": "~/.claude/hooks/iterm-session-color.sh",
+      "source": "hooks/iterm-session-color.sh",
+      "readme": "README.md"
+    },
+    {
+      "label": "session-note-discipline-auditor.py",
+      "live": "~/.claude/hooks/session-note-discipline-auditor.py",
+      "source": "hooks/session-note-discipline-auditor.py",
+      "readme": "README.md"
+    },
+    {
+      "label": "session-note-append-only.py",
+      "live": "~/.claude/hooks/session-note-append-only.py",
+      "source": "hooks/session-note-append-only.py",
+      "readme": "README.md"
+    },
+    {
+      "label": "session-note-registrar.py",
+      "live": "~/.claude/hooks/session-note-registrar.py",
+      "source": "hooks/session-note-registrar.py",
+      "readme": "README.md"
+    },
+    {
+      "label": "session-end-marker.py",
+      "live": "~/.claude/hooks/session-end-marker.py",
+      "source": "hooks/session-end-marker.py",
+      "readme": "README.md"
+    },
+    {
+      "label": "cc-park",
+      "live": "~/bin/cc-park",
+      "source": "hooks/cc-park",
+      "readme": "README.md"
+    }
+  ]
+}

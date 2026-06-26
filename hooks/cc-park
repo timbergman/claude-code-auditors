@@ -1,0 +1,5 @@
+#!/bin/sh
+# Mark the current iTerm2 session as parked — held open for follow-ups
+# but not actively in use. Background goes gray (#444444).
+# Typing anything in the session fires UserPromptSubmit → navy (self-clears).
+~/.claude/hooks/iterm-session-color.sh parked

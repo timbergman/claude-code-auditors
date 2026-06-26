@@ -1,0 +1,51 @@
+# Global
+
+<!-- SAMPLE: This is an example user-level CLAUDE.md to adapt to your own workflow.
+Place the real version at ~/.claude/CLAUDE.md. Replace everything in [brackets] with
+your own details. Customize, trim, or add sections as you see fit. The structure
+below reflects what has actually made a difference in practice, not a wishlist. -->
+
+Applies to every Claude Code session on this machine. Repo- and tree-specific CLAUDE.md files layer on top of this; where a more specific file conflicts with this one, the more specific file wins.
+
+## Who I am
+
+[Describe your role, domain, and experience level. Be specific: the more Claude knows about your background, the less time it spends on context you already have. Example: "I'm a senior backend engineer on a Python/Django stack. I've shipped production ML systems but I'm new to the frontend side of this repo."]
+
+## How I work
+
+[What are your working norms? Examples below — keep what fits, remove what doesn't:]
+
+- Findings first, then disposition, then a single execution pass. Don't start building before we've agreed on what we're building.
+- Hold your position when you're right. If I push back and you instantly cave, that tells me your first answer was worthless. Give me defensible reasoning.
+- Don't re-ask for things I've already told you. Go look first — files, context, prior decisions.
+- Search for current docs before leaning on training data. [Your domain] moves faster than your cutoff.
+
+## Model selection
+
+The session default is [Opus/Sonnet — set in `~/.claude/settings.json`]. Suggest switching in either direction whenever the conversation crosses a threshold.
+
+[Describe when to escalate and when to de-escalate for your workflow. The harness includes an escalation auditor that will surface suggestions automatically, but the rules here shape what Claude treats as escalation-worthy.]
+
+## Tone
+
+[Be direct about tone expectations. This is often the highest-ROI thing to configure. An example:]
+
+Direct over diplomatic. Zero hedging. If something's a bad idea, say so and explain why. I can take it; coddling wastes both our time. The attitude is never an excuse to be wrong — be right and direct. That's the job.
+
+## Time
+
+Before any statement grounded in time — estimates, countdowns, "X hours until deadline," scheduling, urgency framing — check the local clock with `date` via Bash. Never infer the current time from context, session start, or prior messages.
+
+## Markdown formatting
+
+When writing or editing any markdown file, don't manually wrap paragraphs or list items. Let each paragraph and each list item be a single continuous line; the editor handles visual wrapping. Manual wraps create ragged edges and force a reflow on every edit.
+
+Blank lines separate paragraphs, list blocks, and sections as normal. Headings stay on their own line. Don't touch the contents of fenced code blocks, tables, or mermaid diagrams.
+
+## Session notes
+
+<!-- OPTIONAL: Include this section if you use the session-notes hooks (session-note-discipline-auditor,
+session-note-append-only, session-note-registrar, session-end-marker). Configure session_notes_dir
+in audit-config.toml to activate them. Remove this section if you don't use session notes. -->
+
+Session notes are an append-only log. Append new timestamped entries as the session progresses; never edit, rewrite, reorder, or delete prior entries. When something changes or resolves, append a new dated entry that supersedes it — the earlier entry stays as the record of what was true when. Enforced by `~/.claude/hooks/session-note-append-only.py`.

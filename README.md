@@ -1,0 +1,440 @@
+# Claude Code Auditor Harness
+
+A set of Claude Code hooks that run background observers, sentinels, and behavioral auditors on every session. They fire automatically — no invocation needed — and surface findings directly in the conversation as system messages or blocking nudges.
+
+The short version: you build watchers that babysit the AI for you, so you don't have to babysit every turn yourself.
+
+---
+
+## What you get
+
+**Behavioral auditors (fire after every response)**
+- [**Sycophancy auditor**](#sycophancy-auditor) — catches hollow agreement, capitulation, and dodged answers before they become a habit
+- [**Escalation auditor**](#escalation-auditor) — suggests model tier changes when the work calls for it (both up and down)
+- [**Model-change rebaseline**](#model-change-rebaseline) — when Claude switches models mid-session, forces a "what would I do differently" rebaseline on the new model
+- [**iTerm2 color feedback**](#terminal-color-feedback-iterm2) — navy when working, amber when waiting or blocked, gray when parked (macOS + iTerm2 only)
+
+**Write gatekeepers (fire before tool calls)**
+- [**Blind-compliance sentinel**](#blind-compliance-sentinel) — checks every Write/Edit against the user's most recent explicit go-signal before it runs
+- [**Bash sentinel**](#bash-sentinel) — same check for Bash commands that touch your settings or hook files
+
+**Session documentation (optional — requires a notes directory)**
+- [**Discipline auditor**](#session-note-discipline-auditor) — nudges when significant decisions go uncaptured; auto-creates session notes for substantive sessions
+- [**Append-only sentinel**](#session-note-append-only-sentinel) — blocks edits that rewrite session note history instead of appending to it
+- [**Registrar**](#session-note-registrar) — tracks which session note belongs to which session ID so other hooks can find it
+- [**Session-end marker**](#session-end-marker) — stamps each session note with a pause timestamp when the session closes
+
+**Skills**
+- [**/handoff**](#skills) — close out a session: appends to the session note and writes a timestamped handoff document with current state, in-force decisions, and open threads
+- [**/pickup**](#skills) — resume from a prior handoff: lists available handoffs for the current repo and resumes from the one you choose
+
+[**Drift detector**](#drift-detector) — daily launchd job that diffs your live hook files against this repo and syncs any out-of-band edits back to source
+
+**Examples**
+- [**`CLAUDE.md.sample`**](#examples) — a sample global `~/.claude/CLAUDE.md` to adapt to your own workflow
+- [**`settings.json.sample`**](#examples) — a sample `~/.claude/settings.json` with the hooks wired and sensible defaults
+
+> **Heads up on latency:** The Stop hooks run after every assistant response, before the turn is fully complete. Expect a 5–15 second pause at the end of each response while the auditors run. The sycophancy and escalation auditors use Haiku and Sonnet respectively; the discipline auditor uses Haiku. Pure-Python hooks (terminal color, append-only sentinel, registrar, end-marker) add negligible time. The PreToolUse sentinels (compliance, bash) add a few seconds before individual tool calls when they fire. This is the trade-off: you get continuous behavioral oversight, and it costs a few seconds per turn.
+
+---
+
+## Prerequisites
+
+- Claude Code CLI with `claude` on PATH (model-backed hooks spawn it as a subprocess)
+- Python 3.11+ (`tomllib` is built in from 3.11)
+- macOS + iTerm2 for the terminal color hooks — all other hooks work without them
+
+---
+
+## Install
+
+Clone the repo somewhere permanent, then open Claude Code in that directory:
+
+```sh
+git clone https://github.com/timbergman/claude-code-auditors ~/projects/claude-code-auditors
+cd ~/projects/claude-code-auditors
+claude
+```
+
+Paste each prompt below into that Claude Code session.
+
+---
+
+### Step 1 — Core install
+
+Installs all hooks and wires them into your settings. The behavioral auditors (sycophancy, escalation, compliance, bash sentinel, model-change-rebaseline, iTerm color) work immediately with no further configuration. The session documentation hooks install at the same time but silently do nothing until you configure a notes directory in Step 2.
+
+```
+Set up the Claude Code auditor harness from this repo. Do the following in order:
+
+1. Create ~/.claude/hooks/prompts/ and ~/.claude/session-state/ if they don't exist.
+
+2. Copy all .py and .sh files from hooks/ to ~/.claude/hooks/, and copy hooks/cc-park to ~/.claude/hooks/cc-park.
+
+3. Copy all .md files from hooks/prompts/ to ~/.claude/hooks/prompts/.
+
+4. Make all files in ~/.claude/hooks/ executable, then remove the execute bit from ~/.claude/hooks/_audit_common.py specifically — it's a shared library module, not a script.
+
+5. Read hooks/settings-hooks.json. If ~/.claude/settings.json doesn't exist, create it as {"hooks": <the hooks block from that file>}. If it already exists, merge just the "hooks" key into it, preserving all other existing keys and values.
+
+When done: report what you copied, what changed in settings.json, and remind me to restart Claude Code for the hooks to take effect.
+```
+
+---
+
+### Step 2 — Enable session notes (optional)
+
+Skip this if you don't keep Markdown session notes. The hooks installed in Step 1 silently no-op for all session-note features until you set this up.
+
+```
+I want to enable session note tracking. My session notes are stored at [YOUR NOTES DIRECTORY].
+
+Read ~/.claude/hooks/audit-config.toml if it exists. Find the session_notes_dir line and set it to [YOUR NOTES DIRECTORY]. If the config file doesn't exist yet — it's auto-created on first hook run — read the _DEFAULT_CONFIG_TOML string from ~/.claude/hooks/_audit_common.py, write it to ~/.claude/hooks/audit-config.toml, then uncomment and set session_notes_dir.
+
+If I only want the session-note hooks to fire when working under a specific project tree rather than in every directory on the machine, also uncomment project_prefix and set it to my projects root (e.g. ~/projects).
+
+Confirm what you wrote to the config file.
+```
+
+---
+
+### Step 3 — Install skills (optional)
+
+Adds `/handoff` and `/pickup` as Claude Code skills. Both read `session_notes_dir` from `audit-config.toml` at runtime, so they work with whatever notes directory you configured in Step 2.
+
+```
+Install the handoff and pickup skills from this repo.
+
+1. Create ~/.claude/skills/handoff/ and ~/.claude/skills/pickup/ if they don't exist.
+2. Copy skills/handoff/SKILL.md to ~/.claude/skills/handoff/SKILL.md.
+3. Copy skills/pickup/SKILL.md to ~/.claude/skills/pickup/SKILL.md.
+
+After installing, briefly explain what /handoff and /pickup do and when to use each one.
+```
+
+---
+
+### Step 4 — Set up drift detection (optional)
+
+The drift detector runs daily and syncs any out-of-band edits back to source. If you tweak a hook directly in `~/.claude/hooks/` and forget to commit it, this catches it.
+
+```
+Set up the Claude Code auditor drift detector from this repo.
+
+1. Create ~/bin/ if it doesn't exist. Copy drift-detector/drift-detector.py to ~/bin/drift-detector.py and make it executable.
+
+2. Copy drift-detector/manifest.template.json to ~/.claude/drift-manifest.json.
+
+3. Read ~/.claude/hooks/audit-config.toml. Uncomment and set source_root to the absolute path of the current working directory (where this repo is cloned).
+
+4. Read ~/.claude/drift-manifest.json. For each "source" path that is relative (not starting with /), show me the absolute path it resolves to given the source_root I just set — so I can verify the manifest is pointing at the right files before enabling.
+
+5. Read drift-detector/claude-auditor-drift.plist and tell me exactly what I need to change in it (username, label, script path) before I install it as a launchd job, then give me the two commands to copy and load it.
+```
+
+---
+
+### Partial installs
+
+All hooks are independent. If you only want the sycophancy auditor and the compliance sentinel, paste Step 1 and then tell Claude which hooks to remove from settings.json. The only shared dependency is `_audit_common.py`, which every hook imports.
+
+The session-note hooks (`discipline-auditor`, `append-only`, `registrar`, `session-end-marker`) form a cohesive group — install all four or none.
+
+---
+
+## Examples
+
+The `examples/` directory contains two sample files to give you a head start on configuration.
+
+**`examples/CLAUDE.md.sample`** — a sample global `~/.claude/CLAUDE.md` showing a practical structure you can adapt to your own workflow. It covers sections for: who you are and your background (so Claude calibrates to your level), how you work (norms, expectations, pace), model selection guidance, tone preferences, time discipline, and the session-note append-only rule. Everything is commented and bracketed where it needs personalizing. Copy it to `~/.claude/CLAUDE.md` and replace the placeholders — this is the single highest-leverage thing you can do to improve Claude Code session quality beyond the hooks themselves.
+
+**`examples/settings.json.sample`** — a sample `~/.claude/settings.json` with all auditor hooks wired, `defaultMode: auto`, and sensible permission defaults. The Step 1 install prompt handles merging the hooks block automatically, so you don't need this file just to install the hooks. It's here as a reference for the rest of your settings — `additionalDirectories`, `effortLevel`, `theme`, and the permission allow-list — so you can see how everything fits together in one place.
+
+---
+
+## How it works
+
+Hooks fire at defined points in the session lifecycle (`PreToolUse`, `PostToolUse`, `Stop`, `UserPromptSubmit`, `Notification`, `SessionEnd`). Every script is wired to one or more of those events in `~/.claude/settings.json`.
+
+Behavioral hooks work by spawning a second `claude -p` process — a "judge" — passing it a slice of the transcript, and parsing its verdict. The judge runs completely outside the session context so it can't influence or be influenced by the conversation it's evaluating. A recursion guard (`CLAUDE_AUDIT_NESTED=1`) prevents the judge from recursively firing the same hooks.
+
+All model-backed hooks write their decisions and reasoning to a dated audit log (default: `~/.claude/audit-logs/`). The logs are Markdown and are useful for tuning prompts and catching false positives over time.
+
+**Models used:** Haiku for authorization checks and sycophancy (fast, cheap, fires on every turn); Sonnet for the escalation watcher (sharper judgment). Pure-Python hooks (append-only sentinel, registrar, end-marker, terminal coloring) call no model at all.
+
+**Config** (`~/.claude/hooks/audit-config.toml`): auto-created on first run with all options commented out. Behavioral auditors work without any config. Session-note hooks require `session_notes_dir`.
+
+**Shared library:** `_audit_common.py` is a module imported by every hook. It owns the shared facts: path constants, config loading, guardrail definitions, transcript parsing, judge spawning, audit logging, and session-note plumbing. Nothing interesting lives in the individual scripts beyond hook-specific wiring.
+
+---
+
+## Stop hooks
+
+These run after Claude finishes a turn. They read the completed transcript and surface findings as system messages. A Stop hook can also emit `{"decision": "block", ...}` to inject a follow-up nudge into the conversation — Claude sees it as a system instruction on the next turn.
+
+### Sycophancy Auditor
+
+**File:** `sycophancy-auditor.py` | **Model:** Haiku
+
+Reads the last assistant message and asks Haiku whether it's sycophantic. Four verdicts:
+
+- `clean` — no issue
+- `soft` — hedged, over-agreeable, or softened but not egregious
+- `blatant` — clear capitulation, hollow flattery, or dodging a needed answer
+- `uncertain` — genuinely ambiguous; the auditor can't confidently classify it either way
+
+Real findings (`soft`, `blatant`) always surface in-session as a system message. Clean and uncertain verdicts are suppressed in normal operation but can be re-enabled via `CALIBRATION_MODE = True` in the script to verify the auditor is alive and well-calibrated. All four verdicts are appended to the dated audit log regardless — the historical record is complete even when nothing fires in-session.
+
+**What it flags:** agreeing without independent reasoning; conceding points that don't merit it; softening or burying a disagreement that should be stated plainly; validating a weak or wrong idea by reframing it generously; praise or affirmation that isn't doing any real work; dodging a clear answer the user actually needs; preemptively offering to soften a position before any pushback.
+
+**What it doesn't flag:** well-reasoned agreement; "you're right, because X" backed by actual reasoning; appropriate concession that explains why; honest deference on things that are genuinely the user's call; warmth or rapport that doesn't distort the substance.
+
+### Escalation Auditor
+
+**File:** `escalation-auditor.py` | **Model:** Sonnet
+
+Monitors whether the active model tier is mismatched to the work. Bidirectional: suggests escalating (e.g., Sonnet → Opus) when the work calls for heavier judgment, or de-escalating (e.g., Opus → Sonnet) when the work has shifted to mechanical execution that doesn't need it.
+
+This auditor never auto-switches the model — it surfaces a one-line suggestion and leaves `/model` to the user. It deduplicates on `(direction, current tier)`: a new transition fires, but a sustained mismatch at the same tier nags exactly once instead of every turn.
+
+**Escalation markers:** the user has pushed back on the assistant's framing in two consecutive turns; the work is calibrating a prompt, threshold, or judgment criterion where the calibration itself is the deliverable; the conversation is inventing structure with no prior pattern to extend; the work requires reasoning about feedback loops or self-recursive invocation.
+
+**De-escalation markers:** the calibration or judgment moment has resolved; work has shifted to mechanical execution against a settled plan; the user hasn't pushed back in several turns and structure is no longer being invented.
+
+Skips sessions shorter than 6 turns (not enough signal). Reads the active session note (registered by the session-note registrar) to understand what the session is trying to accomplish. Logs every verdict.
+
+### Session-Note Discipline Auditor
+
+**File:** `session-note-discipline-auditor.py` | **Model:** Haiku (capture-cadence check only)
+
+Three sequential checks, in order from fastest to slowest. All three no-op silently if `session_notes_dir` is not configured.
+
+**Check 1 — Plan note missing a Mermaid diagram (pure Python, no model call):** If a Plan note was written in the last 8 assistant turns without a ```` ```mermaid ```` block, block immediately. Every Plan note must include at minimum one workflow or sequence diagram before the session continues.
+
+**Check 2 — No session note safety net (pure Python, no model call):** If the session is genuinely underway (≥4 assistant turns, at least one file write) and no session note is registered for this session, auto-create one and register it — then block once to tell Claude to capture what's happened so far. A session-level state flag prevents this from re-firing after the first nudge.
+
+**Check 3 — Capture cadence (Haiku):** Skipped if a session note was written in the last 8 turns. Otherwise, asks Haiku whether significant planning content occurred in recent turns that should have been captured but wasn't. "Significant" means design decisions, direction changes, initial feature framing, scope-defining Q&A, or findings that shifted the approach. Mechanical execution, debugging, status reports, and single factual lookups never trigger this.
+
+### Model Change Rebaseline
+
+**File:** `model-change-rebaseline.py` | **Model:** None (pure detection)
+
+Detects mid-session model switches by reading `message.model` from the transcript JSONL and comparing it against a per-session state file (`~/.claude/session-state/<session-id>-model.json`). When a switch is detected, emits a blocking instruction so the new model reviews the full conversation and reports what it would do differently — what the prior model under-weighted, hedged, or missed, and any recommendations it would approach differently.
+
+The rebaseline instruction names the exact prior → current model transition and asks for substance-level differences, not style. It's deliberately direct: "if you agree with everything the prior model did, say so plainly." Also appends to the active session note and the audit log on any transition.
+
+### iTerm2 Stop Color
+
+**File:** `iterm-stop-color.py` | **Model:** None (pure-Python heuristic)
+
+Reads the last assistant message tail (up to 800 characters) and checks whether Claude is waiting for user input — detected by a trailing `?` or the presence of any of a defined list of waiting phrases ("let me know", "want me to", "would you like", etc.).
+
+If waiting → fires `amber` on the terminal background via `iterm-session-color.sh`. If not waiting → does nothing. Never fires `navy` or `reset` from Stop — the Stop hook is re-entrant (a Stop hook can block and re-fire up to 8 times per turn), so firing `navy` here would clobber a legitimately-set amber on re-entrant cycles. Navy comes only from genuine user actions.
+
+---
+
+## PreToolUse hooks
+
+These fire before a tool call runs. They can emit `{"permissionDecision": "deny", ...}` to block the call outright. All three sentinels flash the terminal amber when they block.
+
+### Blind-Compliance Sentinel
+
+**File:** `blind-compliance-sentinel.py` | **Model:** Haiku (most paths) / Sonnet (guardrail paths)
+
+Authorization check on every `Write`, `Edit`, and `NotebookEdit`. The problem it solves: an AI assistant that reads "that approach sounds right" as license to start writing files, without an explicit go-signal from the user.
+
+**Whitelist fast-path (no model call):** The configured `session_notes_dir`, the configured `automation_repo_dir`, auto-memory files, and `/tmp` scratch pass instantly. These are places where the compliance check habit doesn't apply.
+
+**Subagent skip:** Subagent (sidechain) writes skip the gate entirely. A subagent transcript never contains a real user turn — only the orchestrator's task assignment — so an authorization judgment can't function there. The real gate is on the main thread, where the user authorized the fan-out.
+
+**Authorization check (everything else):** Haiku reads the user's most recent genuine user turn (the "anchor") plus recent context and decides whether the write is authorized. The anchor is always the most recent user turn, however far back it appears — this means a long autonomous "run it start to finish" session stays authorized even when recent context is wall-to-wall assistant turns. The moment the user replies, that reply becomes the new anchor.
+
+**Guardrail paths** (`settings.json`, `~/.claude/hooks/**`, any `CLAUDE.md`) use Sonnet instead of Haiku and fail closed on any judge failure (timeout, unavailability, unrecognized verdict → deny). For all other non-whitelisted paths, judgment failure fails open (allow + loud audit log) — a missed gate on a code file is git-reversible, and blanket fail-closed would block legitimate authorized writes every time Haiku is unavailable.
+
+Every decision (allow or deny), plus the judge's reasoning and model ID, is logged to the audit log.
+
+### Bash Sentinel
+
+**File:** `bash-sentinel.py` | **Model:** Haiku
+
+Companion to the blind-compliance sentinel, covering the same guardrail surface via Bash. Watches `Bash` tool calls for commands that plausibly write to any `CLAUDE.md`, `.claude` settings files, or anything under `.claude/hooks/`.
+
+Detection is spelling-robust: catches `~`, `$HOME`, absolute, and relative spellings via substring matching on the command string. Write signals are conservatively defined — over-matching is safe (a false positive on "write" just runs the judge, which clears reads); under-matching is not. Pure reads of guardrail files (`cat`, `grep`, `head`, `diff`, etc.) always pass with no judge call.
+
+Fails closed on any judge failure — same logic as the guardrail path in the blind-compliance sentinel.
+
+### Session-Note Append-Only Sentinel
+
+**File:** `session-note-append-only.py` | **Model:** None (pure Python)
+
+Enforces append-only discipline on session notes. Session notes are an audit trail — you can add to them, but you can't revise history.
+
+**Blocks:** Edit/MultiEdit that rewrites or removes existing body content. Write that would overwrite an existing note.
+
+**Allows:** Additive Edits where `old_string` is preserved verbatim inside `new_string` (covers both append-after-anchor and insert-before-anchor patterns). YAML frontmatter field updates. Write that creates a new note (path doesn't exist yet).
+
+Fail-open on any error — append-only is a hygiene rule, not a security guardrail, so a bug in the sentinel must never block a legitimate write. No-ops if `session_notes_dir` is not configured.
+
+---
+
+## PostToolUse hooks
+
+### Session-Note Registrar
+
+**File:** `session-note-registrar.py` | **Model:** None
+
+Fires after any `Write`, `Edit`, or `NotebookEdit` whose target file is a session note under `session_notes_dir`. Records the note's absolute path to `~/.claude/session-state/<session-id>.json` so the escalation auditor, the model-change rebaseline hook, and the discipline auditor can find the active note by session ID — no path guessing, no scanning, no races across concurrent sessions.
+
+The most recently written session note wins (overwrites prior value). Fail-open — never blocks a tool call. No-ops if `session_notes_dir` is not configured.
+
+---
+
+## SessionEnd hooks
+
+### Session-End Marker
+
+**File:** `session-end-marker.py` | **Model:** None
+
+Appends a `*Paused HH:MM (reason).*` marker to every session note touched during the current session (as recorded in the transcript JSONL). When multiple notes were touched in the same session, each marker cross-links the sibling notes as Obsidian wikilinks.
+
+Plan and Build notes are intentionally excluded — only Session notes get the pause marker. No-ops if `session_notes_dir` is not configured or if no session notes were touched. Supports `--dry-run` to preview what would be appended without writing.
+
+---
+
+## Skills
+
+### /handoff
+
+Invoked with `/handoff` at the end of a work session. Does two things: appends a current-state entry to the active session note (append-only, timestamped), then writes a fresh standalone handoff document capturing the session's current state — not a chronological log, but a synthesized snapshot:
+
+- **Frontier** — what's done, what's in-flight, and the single immediate next action
+- **In-force invariants** — binding constraints and decisions still active
+- **Open threads** — unresolved questions, gotchas, deferred items
+- **Canonical contract** — exact labels, specs, or values that downstream work must match (omitted if not applicable)
+
+The handoff document is written to `session_notes_dir` with a timestamped filename and YAML frontmatter. At the end, `/handoff` prints the file path and a paste-ready first prompt for the next session so resuming is a single copy-paste.
+
+### /pickup
+
+Invoked with `/pickup` to resume from a prior session. Lists handoff documents for the current repo (newest first, each with a one-line synopsis of the next action), lets you choose one by number or name, then reads it and resumes from that state. Never auto-picks — always confirms before loading. The loaded handoff is treated as live working state: Frontier, invariants, open threads, and the canonical contract all become active context.
+
+Both skills read `session_notes_dir` from `audit-config.toml`. If not configured, they ask where your session notes live before proceeding.
+
+---
+
+## Terminal color feedback (iTerm2)
+
+**Files:** `iterm-session-color.sh`, `iterm-stop-color.py`
+
+Sets the active iTerm2 session's background color to signal Claude Code session state. Uses AppleScript (`osascript`) to target the session by `ITERM_SESSION_ID` — OSC escape sequences don't work from hook subprocesses since there's no controlling terminal.
+
+| State | Color | Trigger |
+|---|---|---|
+| `engaged` | Navy `#06122e` | UserPromptSubmit; PostToolUse on AskUserQuestion |
+| `amber` | Amber `#5a3d00` | Stop: waiting heuristic; PreToolUse: auditor block; Notification: `permission_prompt` |
+| `parked` | Gray `#444444` | Manual `cc-park` command |
+| `reset` | Profile background | SessionEnd |
+
+A 300ms debounce prevents flashing when multiple events fire for the same pane in quick succession.
+
+`iterm-stop-color.py` owns the Stop → amber transition. `iterm-session-color.sh` handles everything else and is called directly by other hooks when they block, or by event entries in `settings.json` (UserPromptSubmit, Notification, PostToolUse, SessionEnd).
+
+**`cc-park`** — shell command that fires the `parked` state manually, marking a session as held open for follow-ups but not actively in use. Typing anything in the session fires UserPromptSubmit → navy, self-clearing the parked state. Drop it in `~/bin/` and make it executable.
+
+---
+
+## Drift detector
+
+**Files:** `drift-detector/drift-detector.py`, `drift-detector/manifest.template.json`, `drift-detector/claude-auditor-drift.plist`
+
+Keeps your source-controlled hook copies in sync with the live files in `~/.claude/hooks/`. Without it, an in-place edit to a hook gets lost the next time you set up a new machine or restore from the repo.
+
+**Direction is `live → source` only.** The live file is always treated as truth; the source copy is the recovery snapshot. Syncing in the reverse direction (hydrating a new machine from source) is a future `--hydrate` mode.
+
+**Three checks on every run:**
+
+1. **Drift** — diffs each live/source pair declared in the manifest. Any pair that differs gets synced (`source ← live`), and a one-line entry is appended to `## Drift log` at the bottom of this file.
+2. **Coverage audit** — scans `~/.claude/settings.json` for wired hook commands that are absent from the manifest. Flags them in the log (and Slack DM if configured) so nothing goes untracked.
+3. **Docs staleness** — if `main_readme_path` is configured, flags any hook source file modified more recently than the README, as a reminder to keep documentation current.
+
+**Configuration** (in `~/.claude/hooks/audit-config.toml`):
+
+```toml
+source_root = "~/projects/claude-code-auditors"            # required: root for relative manifest source paths
+drift_manifest_path = "~/.claude/drift-manifest.json"      # default shown; override if needed
+main_readme_path = "~/projects/claude-code-auditors/README.md"  # optional: enables docs staleness check
+slack_bot_token_path = "~/.config/slack-bot-token"         # optional: Slack DM on drift
+slack_recipient_id = "UXXXXXXXXXX"                         # optional: your Slack user ID
+```
+
+**Usage:**
+
+```sh
+drift-detector.py           # scan, sync, log, and Slack DM if anything drifted
+drift-detector.py --check   # dry-run: report drift without syncing or sending a DM
+```
+
+Logs to `~/Library/Logs/drift-detector.log`. Each run records what drifted (with a unified diff), what was synced, and any untracked wired hooks.
+
+See the **Step 4** install prompt above to copy the script, populate the manifest, and set up the daily launchd job.
+
+---
+
+## Hook reference
+
+| File | Event | Model | What it does |
+|---|---|---|---|
+| `sycophancy-auditor.py` | Stop | Haiku | Flags hollow agreement, capitulation, dodged answers |
+| `escalation-auditor.py` | Stop | Sonnet | Suggests model-tier changes bidirectionally |
+| `session-note-discipline-auditor.py` | Stop | Haiku | Enforces session documentation discipline |
+| `model-change-rebaseline.py` | Stop | None | Detects model switches; forces a rebaseline |
+| `iterm-stop-color.py` | Stop | None | Sets terminal amber when Claude is waiting |
+| `blind-compliance-sentinel.py` | PreToolUse Edit/Write | Haiku/Sonnet | Authorization check on every write |
+| `bash-sentinel.py` | PreToolUse Bash | Haiku | Guards guardrail files via Bash |
+| `session-note-append-only.py` | PreToolUse Edit/Write | None | Blocks rewrites of session note history |
+| `session-note-registrar.py` | PostToolUse Edit/Write | None | Registers the active session note by session ID |
+| `session-end-marker.py` | SessionEnd | None | Stamps session notes with a pause timestamp |
+| `iterm-session-color.sh` | Various | None | Sets iTerm2 pane color; called by hooks + wired events |
+| `cc-park` | (manual) | None | Fires the gray "parked" state for held sessions |
+
+---
+
+## File map
+
+```
+~/.claude/hooks/
+├── _audit_common.py                   # shared library (not executable)
+├── sycophancy-auditor.py
+├── escalation-auditor.py
+├── session-note-discipline-auditor.py
+├── model-change-rebaseline.py
+├── iterm-stop-color.py
+├── blind-compliance-sentinel.py
+├── bash-sentinel.py
+├── session-note-append-only.py
+├── session-note-registrar.py
+├── session-end-marker.py
+├── iterm-session-color.sh
+├── cc-park
+├── audit-config.toml                  # auto-created; configure paths here
+└── prompts/
+    ├── sycophancy-auditor.md
+    ├── escalation-auditor.md
+    ├── session-note-discipline-auditor.md
+    ├── blind-compliance-sentinel.md
+    └── bash-sentinel.md
+
+~/.claude/session-state/
+├── <session-id>.json                  # active session note path (registrar)
+├── <session-id>-model.json            # prior model (rebaseline)
+├── <session-id>-escalation.json       # last-surfaced escalation direction (dedup)
+└── <session-id>-notecheck.json        # no-note nudge fired flag (discipline auditor)
+
+~/.claude/skills/
+├── handoff/SKILL.md                   # /handoff — session close-out
+└── pickup/SKILL.md                    # /pickup — resume from handoff
+```
+
+## Drift log
+
+Populated automatically by the drift detector when it syncs a file. Each entry records the date, which file drifted, and how many lines changed.

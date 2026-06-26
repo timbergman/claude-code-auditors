@@ -1,0 +1,160 @@
+{
+  "_comment": "Sample ~/.claude/settings.json with the auditor hooks wired in. Replace ~/YOURPROJECT with your actual project root. Remove 'additionalDirectories' entries you don't need. The 'hooks' block is the main thing to adapt; everything else is personal preference.",
+
+  "permissions": {
+    "allow": [
+      "Bash(git add*)",
+      "Bash(git commit*)",
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git log*)",
+      "Bash(git stash*)",
+      "Read(~/.claude/**)",
+      "Read(/tmp/**)",
+      "Write(/tmp/**)",
+      "Edit(/tmp/**)",
+      "Bash(ls *)",
+      "Bash(find *)",
+      "Bash(grep *)",
+      "Bash(diff *)",
+      "WebFetch(domain:*)"
+    ],
+    "defaultMode": "auto",
+    "additionalDirectories": [
+      "~/YOURPROJECT",
+      "~/.claude",
+      "/tmp"
+    ]
+  },
+
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/session-note-registrar.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/iterm-session-color.sh engaged",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/blind-compliance-sentinel.py",
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|MultiEdit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/session-note-append-only.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/bash-sentinel.py",
+            "timeout": 35
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/sycophancy-auditor.py",
+            "timeout": 45
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/session-note-discipline-auditor.py",
+            "timeout": 45
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/escalation-auditor.py",
+            "timeout": 60
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/model-change-rebaseline.py",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/iterm-stop-color.py",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/iterm-session-color.sh engaged",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/iterm-session-color.sh blocked",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/session-end-marker.py"
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/iterm-session-color.sh reset",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+
+  "effortLevel": "xhigh",
+  "theme": "dark",
+  "editorMode": "normal",
+  "inputNeededNotifEnabled": true,
+  "agentPushNotifEnabled": true
+}

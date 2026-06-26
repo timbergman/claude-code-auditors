@@ -1,0 +1,127 @@
+{
+  "_comment": "Hooks block for ~/.claude/settings.json. Merge the 'hooks' key into your settings. Commands use ~/.claude/hooks/ — replace ~ with your home path if Claude Code doesn't expand it on your system.",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/session-note-registrar.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/iterm-session-color.sh engaged",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/blind-compliance-sentinel.py",
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|MultiEdit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/session-note-append-only.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/bash-sentinel.py",
+            "timeout": 35
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/sycophancy-auditor.py",
+            "timeout": 45
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/session-note-discipline-auditor.py",
+            "timeout": 45
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/escalation-auditor.py",
+            "timeout": 60
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/model-change-rebaseline.py",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/iterm-stop-color.py",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/iterm-session-color.sh engaged",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/iterm-session-color.sh blocked",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/session-end-marker.py"
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/iterm-session-color.sh reset",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
