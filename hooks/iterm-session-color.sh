@@ -7,11 +7,16 @@
 # AppleScript color format: {R, G, B} with 0-65535 per channel (value × 257).
 #
 # State machine:
-#   engaged  navy  #06122e  — UserPromptSubmit: Claude is working
+#   engaged  navy  #06122e  — UserPromptSubmit / PostToolUse(AskUserQuestion): working
+#   amber    amber #5a3d00  — iterm-stop-color: turn ended waiting on the user
 #   authz    amber #5a3d00  — auditor blocked a tool, explicit authZ needed
 #   blocked  amber #5a3d00  — Notification(permission_prompt): built-in permission dialog
 #   parked   gray  #444444  — manually parked via cc-park (held for follow-up)
 #   reset    profile bg     — SessionEnd: profile background
+#
+# Pane-ownership guard: only the top-level interactive session that OWNS the
+# pane paints it; child/subagent sessions that merely inherit ITERM_SESSION_ID
+# are filtered out below (they would otherwise clobber the owner's color).
 #
 # Debounce: multiple sessions sharing the same ITERM_SESSION_ID race to update
 # the same pane. A 300ms window ensures only the last fire in a burst calls
@@ -19,6 +24,31 @@
 
 SESSION_UUID=$(printf '%s' "$ITERM_SESSION_ID" | cut -d: -f2)
 [ -z "$SESSION_UUID" ] && exit 0
+
+# Pane-ownership guard. Only the top-level interactive session that OWNS this
+# pane may paint it. Child sessions — subagents, background/spawned agents, any
+# `claude` started as a subprocess — inherit ITERM_SESSION_ID and would else
+# repaint the pane (each fires `engaged` on start and `reset` on SessionEnd),
+# clobbering the owner's amber/navy within seconds. The owner's claude PROCESS
+# env has no CLAUDE_CODE_CHILD_SESSION; a child claude (spawned as the owner's
+# subprocess) inherits it. Walk to the nearest `claude` executable ancestor and
+# bail if it is a child. Hooks run as a direct child of the session's claude
+# process, so this matches on the first hop in practice; the walk is a safety
+# net. Match the executable (claude / */claude), NOT any command merely
+# containing "claude", so a `.claude`-path shell wrapper is never mistaken for
+# the session and made to silence the owner.
+_anc=$PPID
+_hop=0
+while [ "$_hop" -lt 6 ] && [ -n "$_anc" ]; do
+  _cmd=$(ps -o command= -p "$_anc" 2>/dev/null)
+  case "${_cmd%% *}" in
+    claude|*/claude)
+      ps eww -p "$_anc" 2>/dev/null | grep -q 'CLAUDE_CODE_CHILD_SESSION' && exit 0
+      break ;;
+  esac
+  _anc=$(ps -o ppid= -p "$_anc" 2>/dev/null | tr -d ' ')
+  _hop=$((_hop + 1))
+done
 
 case "$1" in
   engaged) COLOR="{1542, 4626, 11822}"   ;;  # navy  #06122e

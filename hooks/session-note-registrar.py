@@ -2,10 +2,12 @@
 """Session Note Registrar — PostToolUse hook.
 
 Fires after any Write/Edit/NotebookEdit whose target file is a session note
-under the configured SESSION_NOTES_DIR. Writes the absolute path of that note
-to ~/.claude/session-state/<session-id>.json so other hooks (the
-escalation-auditor and model-change-rebaseline) can find the active session
-note by session ID — no guessing, no scanning, no races across concurrent sessions.
+under the configured SESSION_NOTES_DIR. Writes the absolute path of that note —
+plus its parsed stamp/repo/title components — to
+~/.claude/session-state/<session-id>.json so other hooks (the escalation-auditor,
+model-change-rebaseline, and the discipline auditor's rename-sync) can find the
+active session note by session ID — no guessing, no scanning, no races across
+concurrent sessions.
 
 The most recently written session note wins: each fire overwrites the prior value.
 
@@ -56,9 +58,12 @@ def main() -> int:
         file_path = extract_file_path(hook_input)
         if not is_session_note(file_path):
             return 0
-        ac.set_session_note_path(
-            session_id, str(pathlib.Path(file_path).expanduser().resolve())
-        )
+        resolved = str(pathlib.Path(file_path).expanduser().resolve())
+        cwd = hook_input.get("cwd", "")
+        stamp, repo, title = ac.parse_session_note_name(
+            pathlib.Path(resolved).name, ac.repo_for(cwd))
+        ac.set_session_note_state(
+            session_id, note_path=resolved, stamp=stamp, repo=repo, title=title)
     except Exception:
         pass
     return 0

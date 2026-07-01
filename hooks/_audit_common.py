@@ -21,6 +21,7 @@ import fcntl
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -52,6 +53,13 @@ _DEFAULT_CONFIG_TOML = """\
 
 # Session note Markdown template. Optional — a basic note is created if absent.
 # session_note_template = "~/Notes/Templates/Session Note.md"
+
+# Notes root for wikilink maintenance (optional). When a session note is renamed
+# (e.g. after a /rename), '[[wikilink]]' references to it are rewritten across the
+# .md files under this root. Defaults to session_notes_dir. Set a broader root
+# (e.g. an Obsidian vault root) if your notes link across directories. Only used
+# by the rename-reconciliation feature; harmless to leave unset.
+# notes_root = "~/Notes"
 
 # ── Project prefix (optional) ────────────────────────────────────────────────
 # Session-notes hooks only fire when Claude Code's cwd starts with this path.
@@ -118,6 +126,10 @@ SESSION_NOTES_DIR = _cfg_path("session_notes_dir")
 
 # SESSION_NOTE_TEMPLATE: None when not configured — basic note created without it.
 SESSION_NOTE_TEMPLATE = _cfg_path("session_note_template")
+
+# NOTES_ROOT: root for wikilink-rewrite scanning on rename. Defaults to
+# SESSION_NOTES_DIR; None when neither is configured — wikilink rewrite no-ops.
+NOTES_ROOT = _cfg_path("notes_root", SESSION_NOTES_DIR)
 
 # PROJECT_PREFIX: "" when not configured — session-notes hooks fire in all projects.
 PROJECT_PREFIX = str(_cfg_path("project_prefix") or "")
@@ -491,26 +503,69 @@ def get_session_note_path(session_id: str):
     return None
 
 
-def set_session_note_path(session_id: str, note_path: str) -> None:
-    """Record the active session-note path for this session (registrar side)."""
+def _read_session_state(session_id: str) -> dict:
+    """Raw state dict for this session ({} on any error)."""
+    try:
+        return json.loads((SESSION_STATE_DIR / f"{session_id}.json").read_text())
+    except Exception:
+        return {}
+
+
+def get_session_note_state(session_id: str) -> dict:
+    """Full registrar state ({session_note_path, stamp, repo, title}) for this
+    session, or {} if no note is recorded or the recorded file no longer exists.
+    The reconcile path needs stamp+repo+title to rename without parsing the name."""
+    data = _read_session_state(session_id)
+    p = data.get("session_note_path")
+    if p and pathlib.Path(p).exists():
+        return data
+    return {}
+
+
+def set_session_note_state(session_id: str, note_path: str = None, stamp: str = None,
+                           repo: str = None, title: str = None) -> None:
+    """Record/refresh the active session note's path + structured components for
+    this session, MERGING with existing fields so a path-only caller doesn't clobber
+    the components. Pass every field when repointing to a different note so stale
+    components don't linger."""
     state_file = SESSION_STATE_DIR / f"{session_id}.json"
     try:
         SESSION_STATE_DIR.mkdir(parents=True, exist_ok=True)
-        state_file.write_text(json.dumps({"session_note_path": note_path}))
+        data = _read_session_state(session_id)
+        if note_path is not None:
+            data["session_note_path"] = note_path
+        if stamp is not None:
+            data["stamp"] = stamp
+        if repo is not None:
+            data["repo"] = repo
+        if title is not None:
+            data["title"] = title
+        state_file.write_text(json.dumps(data))
     except Exception:
         pass
 
 
-def create_session_note(topic: str) -> str:
-    """Create a session note titled '{YYYY.MM.DD.HHmm} - {topic} - Session.md' under
-    SESSION_NOTES_DIR, from the template if present. Returns its path, or '' on failure.
-    Returns '' immediately if SESSION_NOTES_DIR is not configured."""
+def set_session_note_path(session_id: str, note_path: str) -> None:
+    """Back-compat shim: record just the path (existing components preserved)."""
+    set_session_note_state(session_id, note_path=note_path)
+
+
+def create_session_note(repo: str, name: str) -> str:
+    """Create a session note '<stamp> - <repo> - <name> - Session.md' under
+    SESSION_NOTES_DIR (repo omitted from the name only when unknown), from the
+    template if present. Returns its path, or '' on failure. Returns '' immediately
+    if SESSION_NOTES_DIR is not configured. The start-minute stamp keeps parallel
+    same-repo/same-day sessions distinct on disk; `name` is the session's effective
+    title (or a placeholder) and is reconciled to a later /rename by
+    reconcile_session_note. (The exists-first check keeps a within-minute double-call
+    from double-creating.)"""
     if SESSION_NOTES_DIR is None:
         return ""
-    topic = (topic or "Session").strip() or "Session"
+    name = sanitize_component(name) or "Session"
+    repo = sanitize_component(repo)
     now = datetime.datetime.now()
     stamp = now.strftime("%Y.%m.%d.%H%M")
-    note_name = f"{stamp} - {topic} - Session.md"
+    note_name = session_note_filename(stamp, repo, name)
     note_path = SESSION_NOTES_DIR / note_name
     if note_path.exists():
         return str(note_path)
@@ -519,27 +574,180 @@ def create_session_note(topic: str) -> str:
         if SESSION_NOTE_TEMPLATE and SESSION_NOTE_TEMPLATE.exists():
             template = SESSION_NOTE_TEMPLATE.read_text()
             content = (template
-                       .replace("<feature name>", topic)
+                       .replace("<feature name>", name)
                        .replace("YYYY-MM-DD", now.date().isoformat())
                        .replace("YYYY.MM.DD", now.strftime("%Y.%m.%d")))
         else:
-            content = (f"---\ntype: session\nfeature: {topic}\n"
+            content = (f"---\ntype: session\nfeature: {name}\n"
                        f"date: {now.date().isoformat()}\nmodels_used: []\n---\n\n"
-                       f"# {stamp} — {topic} — Session\n\n## Working notes\n\n")
+                       f"# {stamp} — {name} — Session\n\n## Working notes\n\n")
         note_path.write_text(content)
         return str(note_path)
     except Exception:
         return ""
 
 
-def create_fallback_session_note(session_id: str = "") -> str:
-    """Fallback note ('Model Escalation Log' topic). Creates it and, when a
-    session_id is given, REGISTERS it so repeat callers in the same session
-    reuse it — idempotency without day-reuse."""
-    path = create_session_note("Model Escalation Log")
+def create_fallback_session_note(session_id: str = "", repo: str = "") -> str:
+    """The model-aware hooks' fallback note ('Model Escalation Log' name). Creates
+    it in the canonical '<stamp> - <repo> - Model Escalation Log - Session.md' shape
+    and, when a session_id is given, REGISTERS it (path + components) so repeat
+    callers reuse it and a later /rename can reconcile it like any other note."""
+    path = create_session_note(repo, "Model Escalation Log")
     if path and session_id:
-        set_session_note_path(session_id, path)
+        stamp = pathlib.Path(path).name.split(" - ", 1)[0]
+        set_session_note_state(session_id, note_path=path, stamp=stamp,
+                               repo=sanitize_component(repo), title="Model Escalation Log")
     return path
+
+
+# ── Session-note naming, titles, and rename reconciliation ───────────────────
+def sanitize_component(s: str) -> str:
+    """Make a string safe as one ' - '-delimited filename component: strip, and
+    neutralize the two chars that corrupt note filenames — '/' (path sep) and ':'
+    (macOS Finder swaps ':'<->'/'). Mirrors the handoff skill's convention."""
+    return (s or "").replace("/", "-").replace(":", "-").strip()
+
+
+def session_note_filename(stamp: str, repo: str, name: str) -> str:
+    """Compose the canonical '<stamp> - <repo> - <name> - Session.md'. Repo is
+    dropped cleanly when empty (unknown cwd) so the name never carries a stray
+    delimiter."""
+    name = sanitize_component(name) or "Session"
+    repo = sanitize_component(repo)
+    if repo:
+        return f"{stamp} - {repo} - {name}{SESSION_SUFFIX}"
+    return f"{stamp} - {name}{SESSION_SUFFIX}"
+
+
+def parse_session_note_name(filename: str, repo_hint: str = "") -> tuple:
+    """Parse a session-note basename into (stamp, repo, title), robust to a title
+    that itself contains ' - '. The stamp is token 0; repo is token 1 ONLY when it
+    equals repo_hint (the cwd-derived repo) — otherwise the note is old-format /
+    foreign and the whole middle is the title. Returns ('','','') if unparseable."""
+    base = filename
+    if base.endswith(SESSION_SUFFIX):
+        base = base[: -len(SESSION_SUFFIX)]
+    parts = base.split(" - ")
+    if not parts or not parts[0]:
+        return ("", "", "")
+    stamp = parts[0]
+    rest = parts[1:]
+    repo = ""
+    repo_hint = sanitize_component(repo_hint)
+    if rest and repo_hint and rest[0] == repo_hint:
+        repo = rest[0]
+        rest = rest[1:]
+    return (stamp, repo, " - ".join(rest))
+
+
+def repo_for(cwd: str) -> str:
+    """Repo/dir label for a cwd: git toplevel basename, else the cwd basename.
+    Matches the handoff skill's derivation so session notes and handoffs agree."""
+    if cwd:
+        try:
+            r = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+                               capture_output=True, text=True, timeout=5)
+            top = (r.stdout or "").strip()
+            if top:
+                return pathlib.Path(top).name
+        except Exception:
+            pass
+    return pathlib.Path(cwd).name if cwd else ""
+
+
+def _json_unescape(s: str) -> str:
+    try:
+        return json.loads('"' + s + '"')
+    except Exception:
+        return s
+
+
+def effective_titles(transcript_path: str) -> tuple:
+    """Return (custom_title, ai_title) from the transcript JSONL — the last value of
+    each wins. customTitle is the user's /rename; aiTitle is the auto name. Either
+    may be ''. Mirrors the handoff skill's extraction."""
+    if not transcript_path:
+        return ("", "")
+    try:
+        text = pathlib.Path(transcript_path).read_text()
+    except Exception:
+        return ("", "")
+
+    def last(field: str) -> str:
+        ms = re.findall(r'"%s"\s*:\s*"((?:[^"\\]|\\.)*)"' % field, text)
+        return _json_unescape(ms[-1]) if ms else ""
+
+    return (last("customTitle"), last("aiTitle"))
+
+
+def rewrite_wikilinks(old_base: str, new_base: str) -> int:
+    """Best-effort: rewrite '[[old_base]]' -> '[[new_base]]' across the .md files
+    under NOTES_ROOT (the configured notes root, defaulting to SESSION_NOTES_DIR),
+    including aliased/sectioned forms ([[old|x]], [[old#y]]). No-ops when NOTES_ROOT
+    is unconfigured. Direct file writes (not the Write tool), so no append-only gate
+    applies — this is deliberate link-integrity maintenance (only the link target
+    text changes; note content is otherwise preserved), not a history rewrite.
+    Fail-soft; returns the count of files changed."""
+    if not old_base or not new_base or old_base == new_base or NOTES_ROOT is None:
+        return 0
+    needle = "[[" + old_base
+    pattern = re.compile(r"\[\[" + re.escape(old_base) + r"(?=[\]\|#])")
+    changed = 0
+    try:
+        files = list(NOTES_ROOT.rglob("*.md"))
+    except Exception:
+        return 0
+    for f in files:
+        try:
+            txt = f.read_text()
+        except Exception:
+            continue
+        if needle not in txt:
+            continue
+        new_txt = pattern.sub("[[" + new_base, txt)
+        if new_txt != txt:
+            try:
+                f.write_text(new_txt)
+                changed += 1
+            except Exception:
+                pass
+    return changed
+
+
+def reconcile_session_note(session_id: str, transcript_path: str, cwd: str) -> str:
+    """Rename this session's note to match a deliberate /rename. If the user has set
+    a customTitle that differs from the note's tracked title, rename the file to the
+    canonical '<stamp> - <repo> - <customTitle> - Session.md' (original stamp
+    preserved), update state, and rewrite inbound wikilinks. customTitle ONLY —
+    aiTitle drift is intentionally ignored (it churns). Returns the new basename if
+    renamed, else ''. Fail-soft: never raises."""
+    try:
+        state = get_session_note_state(session_id)
+        if not state:
+            return ""
+        old_path = pathlib.Path(state["session_note_path"])
+        custom = sanitize_component(effective_titles(transcript_path)[0])
+        if not custom or custom == state.get("title", ""):
+            return ""
+        stamp = state.get("stamp") or parse_session_note_name(old_path.name, repo_for(cwd))[0]
+        if not stamp:
+            return ""
+        repo = state.get("repo") or repo_for(cwd)
+        new_name = session_note_filename(stamp, repo, custom)
+        new_path = old_path.parent / new_name
+        if new_path == old_path:
+            return ""
+        if new_path.exists():
+            # Target already taken — don't clobber; record the title so we stop retrying.
+            set_session_note_state(session_id, title=custom)
+            return ""
+        old_path.rename(new_path)
+        set_session_note_state(session_id, note_path=str(new_path), stamp=stamp,
+                               repo=repo, title=custom)
+        rewrite_wikilinks(old_path.stem, new_path.stem)
+        return new_name
+    except Exception:
+        return ""
 
 
 def append_to_note(note_path: str, entry: str) -> None:

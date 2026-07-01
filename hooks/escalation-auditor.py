@@ -243,7 +243,7 @@ def main() -> int:
 
     note_filename = ""
     if should_surface:
-        note_path = ac.get_session_note_path(session_id) or ac.create_fallback_session_note(session_id)
+        note_path = ac.get_session_note_path(session_id) or ac.create_fallback_session_note(session_id, ac.repo_for(cwd))
         if note_path:
             note_filename = pathlib.Path(note_path).name
             append_to_session_note(note_path, direction, marker, reasoning, current_model)

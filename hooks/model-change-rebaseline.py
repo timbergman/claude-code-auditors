@@ -149,7 +149,7 @@ def main() -> int:
 
     note_path = ac.get_session_note_path(session_id)
     if not note_path:
-        note_path = ac.create_fallback_session_note(session_id)
+        note_path = ac.create_fallback_session_note(session_id, ac.repo_for(cwd))
     if note_path:
         append_to_session_note(note_path, prior_model, current_model)
 

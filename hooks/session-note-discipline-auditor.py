@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Session-Note Discipline Auditor — Stop hook.
 
-Checks, in order, on every assistant response (when PROJECT_PREFIX is set,
+Rename-sync runs first: if the user /renamed the session so the note's title no
+longer matches, the note is renamed on disk (original stamp preserved) and inbound
+wikilinks are rewritten, before any of the checks below. Requires SESSION_NOTES_DIR.
+
+Then checks, in order, on every assistant response (when PROJECT_PREFIX is set,
 only when cwd is under that prefix — otherwise fires in all projects):
 
 1. Plan-note diagram check (Python): a Plan note written in recent turns
@@ -244,6 +248,16 @@ def main() -> int:
     session_id = hook_input.get("session_id", "")
     last_assistant_message = ac.extract_last_assistant_message(transcript_path)
 
+    # Rename-sync: if the user renamed the session (/rename) such that the note's
+    # title no longer matches, rename the note on disk before anything else. Runs
+    # ahead of the cwd/scope guards so it covers any session with a registered note;
+    # no-ops cheaply when there's nothing to reconcile. Requires SESSION_NOTES_DIR.
+    if ac.SESSION_NOTES_DIR is not None:
+        renamed = ac.reconcile_session_note(session_id, transcript_path, cwd)
+        if renamed:
+            print(json.dumps({"systemMessage": f"📓 Session note renamed → {renamed}"}))
+            return 0
+
     # Skip if a project prefix is configured and cwd doesn't match.
     if ac.PROJECT_PREFIX and not cwd.startswith(ac.PROJECT_PREFIX):
         return 0
@@ -268,14 +282,18 @@ def main() -> int:
             and assistant_turns >= MIN_ASSISTANT_TURNS
             and not no_note_already_nudged(session_id)):
         mark_no_note_nudged(session_id)
-        topic = feature_from_cwd(cwd)
-        note_path = ac.create_session_note(topic)
+        custom, ai = ac.effective_titles(transcript_path)
+        name = ac.sanitize_component(custom or ai) or feature_from_cwd(cwd)
+        repo = ac.repo_for(cwd)
+        note_path = ac.create_session_note(repo, name)
         if note_path:
-            ac.set_session_note_path(session_id, note_path)
+            stamp = pathlib.Path(note_path).name.split(" - ", 1)[0]
+            ac.set_session_note_state(session_id, note_path=note_path, stamp=stamp,
+                                      repo=repo, title=name)
             note_name = pathlib.Path(note_path).name
             msg = (f"📓 Started a session note for you — `{note_name}` — since this session has "
                    f"real build activity and nothing was captured yet. Capture what's happened "
-                   f"so far before continuing, and rename it if `{topic}` isn't the title you want.")
+                   f"so far before continuing, and rename it if `{name}` isn't the title you want.")
             return _block(msg, cwd, session_id)
         msg = ("📓 No session note yet and I couldn't auto-create one (session_notes_dir "
                "unreachable?). Start one before continuing.")

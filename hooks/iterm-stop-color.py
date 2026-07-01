@@ -1,17 +1,31 @@
 #!/usr/bin/env python3
-"""iTerm2 Stop-hook color — fires amber when Claude is waiting for user input.
+"""iTerm2 Stop-hook color — sets the pane color at the end of a turn.
 
-Uses a fast pure-Python heuristic instead of a model call: any '?' in the
-tail of the last assistant message, plus a list of common waiting phrases.
-Zero network dependency, fires instantly after Stop.
+Fast pure-Python, no model call, fires instantly after Stop. Three end-of-turn
+states:
 
-Only fires amber; never fires navy/reset from Stop. Stop is re-entrant
-(a Stop hook can block/re-fire up to 8x, and auditor systemMessage cycles
-ride that path), so firing navy here would clobber a legitimately-set amber
-on the next re-entrant cycle. Navy comes only from genuine user actions
-(UserPromptSubmit, auth_success). SessionEnd and cc-park reset to profile
-background.
-RECURSION GUARD: exits 0 immediately if CLAUDE_AUDIT_NESTED=1.
+  amber  — waiting on the user: the last assistant message is a question or a
+           waiting phrase (any '?' in the tail, or a known "want me to" / "let me
+           know" phrase).
+  navy   — still processing: a background task (agent/shell) is running, so the
+           session will auto-continue when it finishes. Left untouched — the pane
+           stays on the working navy set at UserPromptSubmit.
+  reset  — full stop: the turn is done, it is NOT a question, and nothing is
+           pending → the calm/neutral profile background (same color as
+           SessionEnd), distinct from amber's "I need an answer."
+
+Background-pending is read from the Stop hook's `background_tasks` field (each is
+{id, type, status, ...}); a task counts as pending unless its status is terminal.
+`session_crons` (scheduled future jobs) do NOT count — they aren't active now.
+
+RE-ENTRANCY: an auditor that blocks at Stop re-invokes the assistant, firing Stop
+again with `stop_hook_active=True`. `reset` fires ONLY on the turn's first Stop
+(`stop_hook_active` falsy) so a re-entrant cycle can't clobber an amber an earlier
+cycle set. amber may fire on any cycle — it always reflects a real "needs you".
+
+RECURSION GUARD: exits 0 immediately if CLAUDE_AUDIT_NESTED=1. All paints route
+through iterm-session-color.sh, which enforces the pane-ownership guard — a
+child/subagent session's Stop cannot paint the owner's pane.
 """
 
 import re
@@ -56,6 +70,28 @@ def is_waiting(text: str) -> bool:
     return any(p in tail_lower for p in WAITING_PHRASES)
 
 
+# A background task counts as "still pending" unless its status is one of these
+# terminal values. Unknown/blank status → treated as pending (bias toward navy:
+# never prematurely calm a pane that might still be working).
+_TERMINAL_STATUS = {
+    "completed", "complete", "failed", "cancelled", "canceled", "killed",
+    "error", "errored", "done", "succeeded", "success", "timeout", "timed_out",
+}
+
+
+def has_pending_background(hook_input: dict) -> bool:
+    """True if a background task will auto-continue this session — so the Stop is
+    'still processing', not a full stop, and the pane stays navy. Reads the Stop
+    hook's `background_tasks`; session_crons are ignored (scheduled, not active)."""
+    tasks = hook_input.get("background_tasks") or []
+    if not isinstance(tasks, list):
+        return False
+    return any(
+        isinstance(t, dict) and str(t.get("status", "")).strip().lower() not in _TERMINAL_STATUS
+        for t in tasks
+    )
+
+
 def _fire(state: str) -> None:
     try:
         subprocess.Popen(
@@ -76,9 +112,12 @@ def main() -> int:
 
     if is_waiting(last_msg):
         _fire("amber")
-    # Not waiting: do nothing. Stop is re-entrant; firing navy here clobbers
-    # a legitimately-set amber. Navy comes only from UserPromptSubmit /
-    # auth_success. Reset comes only from SessionEnd / cc-park.
+    elif not hook_input.get("stop_hook_active") and not has_pending_background(hook_input):
+        # Genuine full stop — turn done, not a question, nothing pending, the
+        # user's move → calm/neutral reset. Gated on the turn's first Stop
+        # (stop_hook_active falsy) so a re-entrant auditor cycle can't clobber an
+        # amber set earlier. Background pending → do nothing: stays working-navy.
+        _fire("reset")
     return 0
 
 
