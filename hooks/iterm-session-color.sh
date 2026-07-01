@@ -1,8 +1,12 @@
 #!/bin/sh
 # Tint the iTerm2 session background to signal Claude Code session state.
 # Uses AppleScript (osascript) to target the session by ITERM_SESSION_ID.
-# OSC escape sequences don't work from hook subprocesses (no controlling
-# terminal); AppleScript bypasses that entirely.
+# Colored states set an explicit background via AppleScript (`set background
+# color`, a session override). The `reset` state instead DROPS that override via
+# an OSC 111 escape (reset-background-to-default) written to the session's tty
+# device — obtained via AppleScript — so the pane reverts to its real profile
+# background. A hook has no controlling terminal of its own, so the escape goes
+# to the explicit tty device rather than stdout.
 #
 # AppleScript color format: {R, G, B} with 0-65535 per channel (value × 257).
 #
@@ -12,7 +16,9 @@
 #   authz    amber #5a3d00  — auditor blocked a tool, explicit authZ needed
 #   blocked  amber #5a3d00  — Notification(permission_prompt): built-in permission dialog
 #   parked   gray  #444444  — manually parked via cc-park (held for follow-up)
-#   reset    profile bg     — SessionEnd: profile background
+#   reset    profile bg     — SessionEnd / full stop: DROP the override (OSC 111
+#                            to the tty) so the pane reverts to its profile bg —
+#                            no hardcoded color; follows profile changes.
 #
 # Pane-ownership guard: only the top-level interactive session that OWNS the
 # pane paints it; child/subagent sessions that merely inherit ITERM_SESSION_ID
@@ -64,8 +70,7 @@ case "$1" in
       *)                 exit 0 ;;
     esac
     ;;
-  done)    COLOR="{5140, 7453, 11051}"   ;;  # profile background
-  reset)   COLOR="{5140, 7453, 11051}"   ;;  # profile background
+  done|reset) COLOR="__DROP__" ;;  # drop the override -> revert to profile default (OSC 111)
   *)       exit 0 ;;
 esac
 
@@ -76,6 +81,25 @@ printf '%s' "$STAMP" > "$DEBOUNCE_FILE"
 sleep 0.3
 CURRENT=$(cat "$DEBOUNCE_FILE" 2>/dev/null)
 [ "$CURRENT" != "$STAMP" ] && exit 0
+
+if [ "$COLOR" = "__DROP__" ]; then
+  # Revert to the profile default by DROPPING the programmatic override: iTerm's
+  # `set background color` is a session override; OSC 111 (reset-background-to-
+  # default) clears it so the pane falls back to its profile bg — whatever it is,
+  # no hardcoded color. Delivered to the session's tty device (via AppleScript),
+  # since the hook has no controlling terminal of its own.
+  DROP_TTY=$(osascript -e "tell application \"iTerm2\"
+    repeat with w in every window
+      repeat with t in every tab of w
+        repeat with s in every session of t
+          if (unique id of s) is \"$SESSION_UUID\" then return tty of s
+        end repeat
+      end repeat
+    end repeat
+  end tell" 2>/dev/null)
+  [ -n "$DROP_TTY" ] && printf '\033]111\007' > "$DROP_TTY" 2>/dev/null
+  exit 0
+fi
 
 osascript << ASEOF 2>/dev/null
 tell application "iTerm2"
