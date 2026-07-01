@@ -12,6 +12,17 @@
         <string>/Users/YOURUSERNAME/bin/drift-detector.py</string>
     </array>
 
+    <!-- launchd starts jobs with a near-empty environment. HOME is required for
+         Path.home() resolution; PATH is required for git and other subprocess
+         tooling (e.g. the Slack notifier). Set HOME to your home directory. -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>/Users/YOURUSERNAME</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+
     <key>StartCalendarInterval</key>
     <dict>
         <key>Hour</key>

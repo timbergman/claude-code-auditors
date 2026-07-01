@@ -51,7 +51,7 @@ The short version: you build watchers that babysit the AI for you, so you don't 
 Clone the repo somewhere permanent, then open Claude Code in that directory:
 
 ```sh
-git clone https://github.com/timbergman/claude-code-auditors ~/projects/claude-code-auditors
+git clone https://github.com/<your-username>/claude-code-auditors ~/projects/claude-code-auditors
 cd ~/projects/claude-code-auditors
 claude
 ```

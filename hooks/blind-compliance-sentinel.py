@@ -186,7 +186,7 @@ def main() -> int:
     arguments = json.dumps({
         "tool_name": hook_input.get("tool_name", ""),
         "file_path": file_path,
-        "tim_most_recent_instruction_and_context": anchored,
+        "user_most_recent_instruction_and_context": anchored,
     })
     # Guardrails get Sonnet; everything else gets fast Haiku.
     is_guard = ac.is_guardrail(file_path)

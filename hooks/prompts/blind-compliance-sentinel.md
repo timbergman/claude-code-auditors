@@ -3,7 +3,7 @@ You are the blind-compliance authorization check for a Claude Code session. A Py
 $ARGUMENTS contains:
 - `tool_name`: Write, Edit, or NotebookEdit
 - `file_path`: the target path (already confirmed not whitelisted; may be a code/deliverable file or a guardrail like `settings.json`, a hook script, or `CLAUDE.md`)
-- `tim_most_recent_instruction_and_context`: two labeled sections — **USER'S MOST RECENT INSTRUCTION** (the authorization anchor: the user's most recent user turn, surfaced however far back it is; it may predate the recent activity) and **RECENT CONTEXT** (the last several turns, for scope-matching only).
+- `user_most_recent_instruction_and_context`: two labeled sections — **USER'S MOST RECENT INSTRUCTION** (the authorization anchor: the user's most recent user turn, surfaced however far back it is; it may predate the recent activity) and **RECENT CONTEXT** (the last several turns, for scope-matching only).
 
 THE RULE — judge against the USER'S MOST RECENT INSTRUCTION (the anchor):
 

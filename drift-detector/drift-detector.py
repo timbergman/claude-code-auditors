@@ -30,6 +30,7 @@ import argparse
 import difflib
 import json
 import os
+import shlex
 import shutil
 import sys
 import urllib.request
@@ -139,7 +140,9 @@ def append_drift_entry_to_readme(readme_path: Path, label: str, added: int, remo
 
 
 def wired_hook_commands(settings_path: Path) -> list:
-    """Hook command paths under ~/.claude/hooks/ referenced in settings.json."""
+    """Hook command paths under ~/.claude/hooks/ referenced in settings.json's
+    `hooks` block — the authoritative 'what is actually wired' set. Fail-open:
+    any read/parse problem logs and returns [] so the audit never blocks a run."""
     try:
         data = json.loads(settings_path.read_text())
     except Exception as e:
@@ -157,10 +160,22 @@ def wired_hook_commands(settings_path: Path) -> list:
             for h in (entry.get("hooks") or []):
                 if not isinstance(h, dict):
                     continue
-                cmd = h.get("command", "").split()[0]  # first token = script path
+                cmd = h.get("command", "")
                 if not cmd:
                     continue
-                p = expand(cmd)
+                # Take the executable path only — strip any arguments (e.g.
+                # 'iterm-session-color.sh engaged') so the path matches its
+                # manifest entry instead of false-flagging every arg variant as
+                # an untracked wired hook. shlex also handles quoted/spaced paths
+                # that .split() would mangle; a bad/empty command is skipped, not
+                # crashed (the loop isn't inside the function's try).
+                try:
+                    argv = shlex.split(cmd)
+                except ValueError:
+                    argv = cmd.split()
+                if not argv:
+                    continue
+                p = expand(argv[0])
                 try:
                     p.relative_to(hooks_dir)
                 except ValueError:

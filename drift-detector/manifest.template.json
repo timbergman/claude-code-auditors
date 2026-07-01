@@ -78,6 +78,36 @@
       "live": "~/bin/cc-park",
       "source": "hooks/cc-park",
       "readme": "README.md"
+    },
+    {
+      "label": "prompts/bash-sentinel.md",
+      "live": "~/.claude/hooks/prompts/bash-sentinel.md",
+      "source": "hooks/prompts/bash-sentinel.md",
+      "readme": "README.md"
+    },
+    {
+      "label": "prompts/blind-compliance-sentinel.md",
+      "live": "~/.claude/hooks/prompts/blind-compliance-sentinel.md",
+      "source": "hooks/prompts/blind-compliance-sentinel.md",
+      "readme": "README.md"
+    },
+    {
+      "label": "prompts/escalation-auditor.md",
+      "live": "~/.claude/hooks/prompts/escalation-auditor.md",
+      "source": "hooks/prompts/escalation-auditor.md",
+      "readme": "README.md"
+    },
+    {
+      "label": "prompts/session-note-discipline-auditor.md",
+      "live": "~/.claude/hooks/prompts/session-note-discipline-auditor.md",
+      "source": "hooks/prompts/session-note-discipline-auditor.md",
+      "readme": "README.md"
+    },
+    {
+      "label": "prompts/sycophancy-auditor.md",
+      "live": "~/.claude/hooks/prompts/sycophancy-auditor.md",
+      "source": "hooks/prompts/sycophancy-auditor.md",
+      "readme": "README.md"
     }
   ]
 }

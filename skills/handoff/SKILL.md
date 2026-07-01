@@ -31,11 +31,15 @@ Read `~/.claude/hooks/audit-config.toml` (if it exists) and extract `session_not
   [ -z "$NAME" ] && NAME=$(grep -hoE '"aiTitle":"[^"]*"' "$TX" 2>/dev/null | tail -1 | sed -E 's/.*:"(.*)"/\1/')
   ```
 
-  Replace any `/` in each part with `-`.
+  `custom-title` is the user's `/rename`; `ai-title` is the auto name (derived from the first prompt — can be junk if that prompt was vague). If the user named the handoff explicitly in their request, use that instead. Replace any `/` in each part with `-`.
 
 ## 2. Session document (append-only)
 
-Append a brief current-state entry to THIS session's Session note in the configured `session_notes_dir` — the ` - Session.md` you've maintained this session. If none exists, create one (`<stamp> - <repo-or-topic> - Session.md`). Append ONLY: a new `### HH:MM — <label>` entry capturing what changed since the last entry; never edit, reorder, or delete earlier entries.
+Append a brief current-state entry to THIS session's Session note in the configured `session_notes_dir` — the ` - Session.md` you've maintained this session. If none exists, create one as `<stamp> - <repo-or-dir> - <session-name> - Session.md` (same `<repo-or-dir> - <session-name>` as the handoff in §3, just the ` - Session.md` suffix).
+
+**Reconcile the name first (backstop for a late `/rename`).** The session-note discipline auditor auto-renames the note when the user renames the session mid-flight, but if they renamed it at the very end (no turn followed to fire the hook) the file may still carry the old title. Before appending: if the note's title component differs from the effective `<session-name>` from §1, rename the file to `<stamp> - <repo-or-dir> - <session-name> - Session.md` — preserve the ORIGINAL `<stamp>`, only swap the title — and best-effort rewrite any `[[wikilinks]]` to it elsewhere under `session_notes_dir`. Then append.
+
+Append ONLY: a new `### HH:MM — <label>` entry capturing what changed since the last entry; never edit, reorder, or delete earlier entries.
 
 ## 3. Handoff document (fresh timestamped snapshot)
 
