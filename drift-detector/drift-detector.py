@@ -68,7 +68,13 @@ MAIN_README = _cfg_path("main_readme_path")
 SLACK_BOT_TOKEN_PATH = _cfg_path("slack_bot_token_path")
 SLACK_DM_USER_ID = _CFG.get("slack_recipient_id", "")
 
-LOG_PATH = Path.home() / "Library" / "Logs" / "drift-detector.log"
+# Log location is OS-aware: macOS keeps user logs in ~/Library/Logs; on Linux
+# (e.g. an SSH'd VM) there is no such dir, so co-locate with the rest of the
+# harness under ~/.claude/logs.
+if sys.platform == "darwin":
+    LOG_PATH = Path.home() / "Library" / "Logs" / "drift-detector.log"
+else:
+    LOG_PATH = Path.home() / ".claude" / "logs" / "drift-detector.log"
 LIVE_SETTINGS = Path.home() / ".claude" / "settings.json"
 DRIFT_LOG_HEADING = "## Drift log"
 HOOK_SOURCE_PREFIX = "hooks/"

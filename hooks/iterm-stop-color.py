@@ -1,34 +1,41 @@
 #!/usr/bin/env python3
-"""iTerm2 Stop-hook color — sets the pane color at the end of a turn.
+"""iTerm2 Stop-hook color — signals, at the end of a turn, whose move it is.
 
-Fast pure-Python, no model call, fires instantly after Stop. Three end-of-turn
-states:
+End-states on a GENUINE hand-back:
+  - amber   Claude is WAITING ON THE USER — it asked a question or needs a
+            decision / approval before it can continue.
+  - reset   Claude is DONE with nothing pending (a sign-off, a status report) —
+            drop back to the profile default background. NOT navy: navy means
+            "working," and a finished turn is not working.
+  - navy    left untouched (still working) when a background task is pending, so
+            the session will auto-continue — see has_pending_background().
+  (navy itself is only ever set by UserPromptSubmit / auth_success — never here.)
 
-  amber  — waiting on the user: the last assistant message is a question or a
-           waiting phrase (any '?' in the tail, or a known "want me to" / "let me
-           know" phrase).
-  navy   — still processing: a background task (agent/shell) is running, so the
-           session will auto-continue when it finishes. Left untouched — the pane
-           stays on the working navy set at UserPromptSubmit.
-  reset  — full stop: the turn is done, it is NOT a question, and nothing is
-           pending → the calm/neutral profile background (same color as
-           SessionEnd), distinct from amber's "I need an answer."
+"Waiting" is semantic, judged by Haiku (via _audit_common.run_judge): a keyword
+match can't tell "Still need your two calls" (a real request, no '?') from
+"Enjoy the harness" (a sign-off). A trailing '?' short-circuits to amber with no
+model call. The judge is non-deterministic (no temperature control on `claude -p`),
+so the prompt is biased conservative and judge errors fail to reset, not amber.
 
 Background-pending is read from the Stop hook's `background_tasks` field (each is
 {id, type, status, ...}); a task counts as pending unless its status is terminal.
+A pending task suppresses `reset` so the pane stays working-navy until it finishes.
 `session_crons` (scheduled future jobs) do NOT count — they aren't active now.
 
-RE-ENTRANCY: an auditor that blocks at Stop re-invokes the assistant, firing Stop
-again with `stop_hook_active=True`. `reset` fires ONLY on the turn's first Stop
-(`stop_hook_active` falsy) so a re-entrant cycle can't clobber an amber an earlier
-cycle set. amber may fire on any cycle — it always reflects a real "needs you".
+GUARD:
+  - CLAUDE_AUDIT_NESTED=1 -> exit 0. Never run inside a judge subprocess; the
+    Haiku call below spawns one, and its own Stop must not re-enter here.
 
-RECURSION GUARD: exits 0 immediately if CLAUDE_AUDIT_NESTED=1. All paints route
-through iterm-session-color.sh, which enforces the pane-ownership guard — a
-child/subagent session's Stop cannot paint the owner's pane.
+RE-ENTRANCY (stop_hook_active): a single turn can Stop several times — when an
+auditor blocks, Claude continues and Stops again (those later stops carry
+stop_hook_active=True). The real question is sometimes asked in one of those
+continuations (e.g. after the discipline auditor forces a note capture), so
+AMBER must fire on ANY stop. But RESET fires ONLY on the first, genuine stop:
+otherwise a note-capture continuation ending on a statement would clobber an
+amber a question had legitimately set. Net: amber is sticky across a turn's
+stops; reset only ever fires on the real hand-back.
 """
 
-import re
 import subprocess
 import sys
 
@@ -39,35 +46,30 @@ except Exception as _e:
     sys.exit(0)
 
 COLOR_SCRIPT = str(ac.HOOKS_DIR / "iterm-session-color.sh")
+HAIKU_TIMEOUT_SEC = 20
+_MSG_TAIL_CHARS = 2000
 
-# Checked case-insensitively against the tail of the last assistant message.
-WAITING_PHRASES = [
-    "let me know",
-    "say 'done'",
-    'say "done"',
-    "reply with",
-    "reply 'done'",
-    'reply "done"',
-    "want me to",
-    "shall i",
-    "would you like",
-    "do you want",
-    "once you",
-    "when you",
-    "ready to proceed",
-    "go ahead?",
-    "proceed?",
-]
+JUDGE_PROMPT = """\
+You are classifying the FINAL message Claude sent to the user at the end of its turn.
 
+Decide whether Claude is WAITING ON THE USER: is Claude blocked, needing the user to answer or decide something before it can continue?
 
-def is_waiting(text: str) -> bool:
-    if not text:
-        return False
-    tail = text[-800:] if len(text) > 800 else text
-    if re.search(r'\?', tail):
-        return True
-    tail_lower = tail.lower()
-    return any(p in tail_lower for p in WAITING_PHRASES)
+Answer true ONLY if the message contains an explicit question directed at the user, OR an explicit request for the user to choose / confirm / approve / supply something specific that Claude needs.
+
+Answer false for EVERYTHING else. In particular, false includes:
+- sign-offs and closing remarks ("enjoy", "you're all set", "glad it worked");
+- status updates or reports of finished work;
+- statements of fact or explanations;
+- OPTIONAL, courtesy offers where Claude has finished and is not blocked
+  ("if you want, I can...", "let me know if you need anything", "happy to help").
+A mention of something the user COULD optionally do next is NOT waiting. When genuinely unsure, answer false.
+
+Reply with ONLY a JSON object and nothing else: {"waiting": true} or {"waiting": false}
+
+Claude's final message:
+---
+%s
+---"""
 
 
 # A background task counts as "still pending" unless its status is one of these
@@ -93,13 +95,42 @@ def has_pending_background(hook_input: dict) -> bool:
 
 
 def _fire(state: str) -> None:
+    """Run iterm-session-color.sh SYNCHRONOUSLY and wait for it to finish.
+
+    Do NOT Popen here. Popen returns in ~0.01s and leaves the .sh as an orphaned
+    child mid-way through its 0.3s debounce sleep; Claude Code then reaps this hook
+    and kills that orphan BEFORE it writes, so the colour never lands. Blocking
+    until the .sh has written guarantees the byte is on the pty before this hook
+    exits — nothing left to kill."""
     try:
-        subprocess.Popen(
+        subprocess.run(
             [COLOR_SCRIPT, state],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=5,
         )
     except Exception:
         pass
+
+
+def ends_with_question(text: str) -> bool:
+    """Fast-path: the message effectively ends with '?' -> unambiguous ask, fire
+    amber instantly with no model call. Strips trailing whitespace + markdown /
+    punctuation closers first, because messages end on '?**', '?)', '?"' far more
+    often than on a bare '?'. Anything this misses (a full sentence after the
+    question) falls through to the Haiku judge."""
+    if not text:
+        return False
+    return text.rstrip().rstrip('*_`~"\')]}>. \t\r\n').endswith("?")
+
+
+def is_waiting_via_haiku(text: str) -> bool:
+    """Semantic judgement. Fails safe to False on any judge error: a spurious
+    amber is worse than a spurious reset for a 'your turn' signal, and the judge
+    is non-deterministic, so we bias conservative."""
+    if not text:
+        return False
+    result = ac.run_judge(JUDGE_PROMPT % text[-_MSG_TAIL_CHARS:], "haiku", HAIKU_TIMEOUT_SEC)
+    return bool(result.get("waiting"))
 
 
 def main() -> int:
@@ -109,14 +140,23 @@ def main() -> int:
     hook_input = ac.read_stdin_json()
     transcript_path = hook_input.get("transcript_path", "")
     last_msg = ac.extract_last_assistant_message(transcript_path)
+    if not last_msg:
+        return 0
 
-    if is_waiting(last_msg):
+    waiting = ends_with_question(last_msg) or is_waiting_via_haiku(last_msg)
+
+    if waiting:
+        # Question / request -> amber, on EVERY stop. When the discipline auditor
+        # blocks and the continuation is where Claude actually asks the user
+        # something, that stop carries stop_hook_active=True; firing here (rather
+        # than skipping) is what lets that real question turn the pane amber.
         _fire("amber")
     elif not hook_input.get("stop_hook_active") and not has_pending_background(hook_input):
-        # Genuine full stop — turn done, not a question, nothing pending, the
-        # user's move → calm/neutral reset. Gated on the turn's first Stop
-        # (stop_hook_active falsy) so a re-entrant auditor cycle can't clobber an
-        # amber set earlier. Background pending → do nothing: stays working-navy.
+        # Done, nothing pending -> reset to the profile default. ONLY on the
+        # genuine first stop (stop_hook_active falsy): on a re-entrant continuation
+        # we must NOT reset, or a note-capture continuation ending on a statement
+        # would clobber an amber a question legitimately set on the turn's first
+        # stop. A background task still pending -> skip reset, stay working-navy.
         _fire("reset")
     return 0
 
