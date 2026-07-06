@@ -12,7 +12,7 @@ The short version: you build watchers that babysit the AI for you, so you don't 
 - [**Sycophancy auditor**](#sycophancy-auditor) — catches hollow agreement, capitulation, and dodged answers before they become a habit
 - [**Escalation auditor**](#escalation-auditor) — suggests model tier changes when the work calls for it (both up and down)
 - [**Model-change rebaseline**](#model-change-rebaseline) — when Claude switches models mid-session, forces a "what would I do differently" rebaseline on the new model
-- [**iTerm2 color feedback**](#terminal-color-feedback-iterm2) — navy when working, amber when waiting or blocked, gray when parked (macOS + iTerm2 only)
+- [**Terminal color feedback**](#terminal-color-feedback-iterm2) — navy when working, amber when waiting or blocked, gray when parked (macOS + iTerm2 locally, or Linux/SSH into a session opened from iTerm2)
 
 **Write gatekeepers (fire before tool calls)**
 - [**Blind-compliance sentinel**](#blind-compliance-sentinel) — checks every Write/Edit against the user's most recent explicit go-signal before it runs
@@ -34,7 +34,7 @@ The short version: you build watchers that babysit the AI for you, so you don't 
 - [**`CLAUDE.md.sample`**](#examples) — a sample global `~/.claude/CLAUDE.md` to adapt to your own workflow
 - [**`settings.json.sample`**](#examples) — a sample `~/.claude/settings.json` with the hooks wired and sensible defaults
 
-> **Heads up on latency:** The Stop hooks run after every assistant response, before the turn is fully complete. Expect a 5–15 second pause at the end of each response while the auditors run. The sycophancy and escalation auditors use Haiku and Sonnet respectively; the discipline auditor uses Haiku. Pure-Python hooks (terminal color, append-only sentinel, registrar, end-marker) add negligible time. The PreToolUse sentinels (compliance, bash) add a few seconds before individual tool calls when they fire. This is the trade-off: you get continuous behavioral oversight, and it costs a few seconds per turn.
+> **Heads up on latency:** The Stop hooks run after every assistant response, before the turn is fully complete. Expect a 5–15 second pause at the end of each response while the auditors run. The sycophancy and escalation auditors use Haiku and Sonnet respectively; the discipline auditor and the Stop-color hook use Haiku (the color hook fast-paths on a trailing "?" with no model call, so it's usually free). Pure-Python hooks (append-only sentinel, registrar, end-marker, session-color script) add negligible time. The PreToolUse sentinels (compliance, bash) add a few seconds before individual tool calls when they fire. This is the trade-off: you get continuous behavioral oversight, and it costs a few seconds per turn.
 
 ---
 
@@ -42,7 +42,7 @@ The short version: you build watchers that babysit the AI for you, so you don't 
 
 - Claude Code CLI with `claude` on PATH (model-backed hooks spawn it as a subprocess)
 - Python 3.11+ (`tomllib` is built in from 3.11)
-- macOS + iTerm2 for the terminal color hooks — all other hooks work without them
+- For the terminal color hooks: macOS + iTerm2 locally, **or** Claude Code running on Linux over SSH from a session opened in iTerm2 (the over-SSH path writes OSC escapes back to the pty). All other hooks work without either.
 
 ---
 
@@ -225,11 +225,11 @@ The rebaseline instruction names the exact prior → current model transition an
 
 ### iTerm2 Stop Color
 
-**File:** `iterm-stop-color.py` | **Model:** None (pure-Python heuristic)
+**File:** `iterm-stop-color.py` | **Model:** Haiku (with a pure-Python `?` fast-path)
 
-Reads the last assistant message tail (up to 800 characters) and checks whether Claude is waiting for user input — detected by a trailing `?` or the presence of any of a defined list of waiting phrases ("let me know", "want me to", "would you like", etc.).
+Reads the last assistant message tail (up to 2000 characters) and decides whether Claude is waiting on the user. A message that effectively ends in `?` (after stripping trailing whitespace and markdown/punctuation closers like `**`, `)`, `"`) short-circuits to `amber` with no model call. Everything else goes to a Haiku judge that distinguishes a genuine question or request for a decision/approval from a sign-off, a status report, or an optional courtesy offer ("let me know if you need anything"). The judge is biased conservative and fails safe to "not waiting" on any error, since a spurious amber is worse than a spurious reset for a "your turn" signal.
 
-If waiting → fires `amber` on the terminal background via `iterm-session-color.sh`. If not waiting → does nothing. Never fires `navy` or `reset` from Stop — the Stop hook is re-entrant (a Stop hook can block and re-fire up to 8 times per turn), so firing `navy` here would clobber a legitimately-set amber on re-entrant cycles. Navy comes only from genuine user actions.
+If waiting → fires `amber` via `iterm-session-color.sh`, on **every** stop — the real question is sometimes asked in a continuation after an auditor blocks (which carries `stop_hook_active=true`), so amber has to be able to fire on a re-entrant stop. If not waiting → fires `reset` to the profile background, but **only on the genuine first stop**; on a re-entrant continuation it does nothing, so a note-capture continuation that ends on a statement can't clobber an amber a question legitimately set. It never fires `navy` — navy means "working," which comes only from genuine user actions (UserPromptSubmit, auth_success).
 
 ---
 
@@ -326,18 +326,23 @@ Both skills read `session_notes_dir` from `audit-config.toml`. If not configured
 
 **Files:** `iterm-session-color.sh`, `iterm-stop-color.py`
 
-Sets the active iTerm2 session's background color to signal Claude Code session state. Uses AppleScript (`osascript`) to target the session by `ITERM_SESSION_ID` — OSC escape sequences don't work from hook subprocesses since there's no controlling terminal.
+Sets the terminal background color to signal Claude Code session state, cross-platform:
+
+- **macOS + iTerm2 (local):** AppleScript (`osascript`) targets the session by `ITERM_SESSION_ID`. A hook subprocess has no controlling terminal, so AppleScript is what reaches the pane.
+- **Linux / over SSH:** `osascript` doesn't exist and there's still no controlling terminal, so instead the script writes `OSC 11` (set background) / `OSC 111` (reset) escapes straight to the SSH pty **device path** (`$SSH_TTY`, e.g. `/dev/pts/0`). Those bytes travel back through sshd to the local iTerm2, which honors them. Targeting the device path rather than stdout or `/dev/tty` is what makes this work without a controlling tty — it's the Linux counterpart to the AppleScript trick. Override the device with `CC_COLOR_TTY` if needed.
+
+A `CLAUDE_AUDIT_NESTED=1` guard makes nested `claude -p` judge subprocesses no-op, so a judge's own lifecycle hooks can't leak color onto the real pane via the inherited `$SSH_TTY`.
 
 | State | Color | Trigger |
 |---|---|---|
 | `engaged` | Navy `#06122e` | UserPromptSubmit; PostToolUse on AskUserQuestion |
-| `amber` | Amber `#5a3d00` | Stop: waiting heuristic; PreToolUse: auditor block; Notification: `permission_prompt` |
+| `amber` | Amber `#5a3d00` | Stop: waiting (Haiku judge / `?` fast-path); PreToolUse: auditor block; Notification: `permission_prompt` |
 | `parked` | Gray `#444444` | Manual `cc-park` command |
-| `reset` | Profile background | SessionEnd |
+| `reset` | Profile background | SessionEnd; Stop: done and not waiting (first stop only) |
 
 A 300ms debounce prevents flashing when multiple events fire for the same pane in quick succession.
 
-`iterm-stop-color.py` owns the Stop → amber transition. `iterm-session-color.sh` handles everything else and is called directly by other hooks when they block, or by event entries in `settings.json` (UserPromptSubmit, Notification, PostToolUse, SessionEnd).
+`iterm-stop-color.py` owns the Stop → amber / Stop → reset transitions. `iterm-session-color.sh` handles everything else and is called directly by other hooks when they block, or by event entries in `settings.json` (UserPromptSubmit, Notification, PostToolUse, SessionEnd).
 
 **`cc-park`** — shell command that fires the `parked` state manually, marking a session as held open for follow-ups but not actively in use. Typing anything in the session fires UserPromptSubmit → navy, self-clearing the parked state. Drop it in `~/bin/` and make it executable.
 
@@ -388,13 +393,13 @@ See the **Step 4** install prompt above to copy the script, populate the manifes
 | `escalation-auditor.py` | Stop | Sonnet | Suggests model-tier changes bidirectionally |
 | `session-note-discipline-auditor.py` | Stop | Haiku | Enforces session documentation discipline |
 | `model-change-rebaseline.py` | Stop | None | Detects model switches; forces a rebaseline |
-| `iterm-stop-color.py` | Stop | None | Sets terminal amber when Claude is waiting |
+| `iterm-stop-color.py` | Stop | Haiku (`?` fast-path) | Amber when Claude is waiting; reset to profile when done |
 | `blind-compliance-sentinel.py` | PreToolUse Edit/Write | Haiku/Sonnet | Authorization check on every write |
 | `bash-sentinel.py` | PreToolUse Bash | Haiku | Guards guardrail files via Bash |
 | `session-note-append-only.py` | PreToolUse Edit/Write | None | Blocks rewrites of session note history |
 | `session-note-registrar.py` | PostToolUse Edit/Write | None | Registers the active session note by session ID |
 | `session-end-marker.py` | SessionEnd | None | Stamps session notes with a pause timestamp |
-| `iterm-session-color.sh` | Various | None | Sets iTerm2 pane color; called by hooks + wired events |
+| `iterm-session-color.sh` | Various | None | Sets terminal background (iTerm2 AppleScript on macOS / OSC-to-pty over SSH); called by hooks + wired events |
 | `cc-park` | (manual) | None | Fires the gray "parked" state for held sessions |
 
 ---
