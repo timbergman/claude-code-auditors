@@ -229,7 +229,7 @@ The rebaseline instruction names the exact prior → current model transition an
 
 Reads the last assistant message tail (up to 2000 characters) and decides whether Claude is waiting on the user. A message that effectively ends in `?` (after stripping trailing whitespace and markdown/punctuation closers like `**`, `)`, `"`) short-circuits to `amber` with no model call. Everything else goes to a Haiku judge that distinguishes a genuine question or request for a decision/approval from a sign-off, a status report, or an optional courtesy offer ("let me know if you need anything"). The judge is biased conservative and fails safe to "not waiting" on any error, since a spurious amber is worse than a spurious reset for a "your turn" signal.
 
-If waiting → fires `amber` via `iterm-session-color.sh`, on **every** stop — the real question is sometimes asked in a continuation after an auditor blocks (which carries `stop_hook_active=true`), so amber has to be able to fire on a re-entrant stop. If not waiting → fires `reset` to the profile background, but **only on the genuine first stop**; on a re-entrant continuation it does nothing, so a note-capture continuation that ends on a statement can't clobber an amber a question legitimately set. It never fires `navy` — navy means "working," which comes only from genuine user actions (UserPromptSubmit, auth_success).
+If waiting → fires `amber` via `iterm-session-color.sh`, on **every** stop — the real question is sometimes asked in a continuation after an auditor blocks (which carries `stop_hook_active=true`), so amber has to be able to fire on a re-entrant stop. If not waiting → it does **nothing**, leaving the pane on working-navy. It never fires `reset`: settling a finished turn to the calm profile background is owned by the `idle_prompt` Notification (see [Terminal color feedback](#terminal-color-feedback)), which fires only when a turn genuinely ends and the user has been idle ~60s — and, unlike `Stop`, never during an auditor-forced continuation (the session isn't idle then). Firing reset on `Stop` used to paint "done" onto panes that an auditor immediately sent back to work; moving it to `idle_prompt` fixes that at the root and handles pending background tasks for free (a pending task keeps the session non-idle, so `idle_prompt` doesn't fire until the work is finished). It never fires `navy` — navy means "working," which comes only from genuine user actions (UserPromptSubmit, auth_success).
 
 ---
 
@@ -339,11 +339,11 @@ Two guards keep the color honest: a `CLAUDE_AUDIT_NESTED=1` guard makes nested `
 | `engaged` | Navy `#06122e` | UserPromptSubmit; PostToolUse on AskUserQuestion |
 | `amber` | Amber `#5a3d00` | Stop: waiting (Haiku judge / `?` fast-path); PreToolUse: auditor block; Notification: `permission_prompt` |
 | `parked` | Gray `#444444` | Manual `cc-park` command |
-| `reset` | Profile background | SessionEnd; Stop: done and not waiting (first stop only) |
+| `reset` | Profile background | SessionEnd; Notification `idle_prompt` (turn genuinely done + ~60s idle, unless the pane is `amber`/`parked`) |
 
-A 300ms debounce prevents flashing when multiple events fire for the same pane in quick succession.
+A 300ms debounce prevents flashing when multiple events fire for the same pane in quick succession. A small per-pane state file (`/tmp/cc-colorstate-<tty>`) records the last color actually painted, so the `idle_prompt` settle can leave `amber` (your move) and `parked` untouched and settle everything else to the profile background.
 
-`iterm-stop-color.py` owns the Stop → amber / Stop → reset transitions. `iterm-session-color.sh` handles everything else and is called directly by other hooks when they block, or by event entries in `settings.json` (UserPromptSubmit, Notification, PostToolUse, SessionEnd).
+`iterm-stop-color.py` owns the Stop → amber transition, and does nothing when not waiting — there is no Stop → reset. Settling a finished turn to the profile background is driven by the `idle_prompt` Notification (fired when the turn genuinely ends and the user goes idle, never during an auditor-forced continuation). `iterm-session-color.sh` handles everything else and is called directly by other hooks when they block, or by event entries in `settings.json` (UserPromptSubmit, Notification, PostToolUse, SessionEnd).
 
 **`cc-park`** — shell command that fires the `parked` state manually, marking a session as held open for follow-ups but not actively in use. Typing anything in the session fires UserPromptSubmit → navy, self-clearing the parked state. Drop it in `~/bin/` and make it executable.
 
@@ -394,7 +394,7 @@ See the **Step 4** install prompt above to copy the script, populate the manifes
 | `escalation-auditor.py` | Stop | Sonnet | Suggests model-tier changes bidirectionally |
 | `session-note-discipline-auditor.py` | Stop | Haiku | Enforces session documentation discipline |
 | `model-change-rebaseline.py` | Stop | None | Detects model switches; forces a rebaseline |
-| `iterm-stop-color.py` | Stop | Haiku (`?` fast-path) | Amber when Claude is waiting; reset to profile when done |
+| `iterm-stop-color.py` | Stop | Haiku (`?` fast-path) | Amber when Claude is waiting, otherwise nothing (settle-to-reset is driven by the `idle_prompt` Notification, not Stop) |
 | `blind-compliance-sentinel.py` | PreToolUse Edit/Write | Haiku/Sonnet | Authorization check on every write |
 | `bash-sentinel.py` | PreToolUse Bash | Haiku | Guards guardrail files via Bash |
 | `session-note-append-only.py` | PreToolUse Edit/Write | None | Blocks rewrites of session note history |

@@ -17,13 +17,24 @@
 #   engaged  navy  #06122e — UserPromptSubmit / PostToolUse(AskUserQuestion): working
 #   amber    amber #5a3d00 — iterm-stop-color: turn ended waiting on the user
 #   authz    amber #5a3d00 — an auditor blocked a tool; explicit authZ needed
-#   blocked  amber/navy    — Notification: permission_prompt->amber, auth_success->navy
 #   parked   gray  #444444 — cc-park: manually held for follow-up
-#   reset    profile bg    — SessionEnd / full stop: OSC 111 drops the override so the
-#                            pane reverts to its profile default (no hardcoded colour).
+#   blocked  amber/navy/   — Notification, routed by notification_type:
+#            reset            permission_prompt->amber, auth_success->navy,
+#                             idle_prompt->settle to reset (unless amber/parked; see below)
+#   done|    profile bg    — SessionEnd / full stop: OSC 111 drops the override so the
+#   reset                    pane reverts to its profile default (no hardcoded colour).
+#
+# WHY reset is NOT fired on Stop. A turn's first Stop is exactly when a Stop-auditor is
+# most likely to block and force a continuation; firing reset there paints "done" onto a
+# pane that immediately goes back to work, with no path back to navy (UserPromptSubmit
+# doesn't fire on an auditor continuation). So settle-to-calm is driven by the idle_prompt
+# Notification instead — it fires 60s after a turn GENUINELY ends with the user not
+# responding, and never during a continuation (the session isn't idle then).
 #
 # Debounce: multiple events can race to paint the same pane in a burst. A 300ms
 # window ensures only the last fire actually writes — eliminates flashing.
+# State file (/tmp/cc-colorstate-<tty>): the last state actually painted, so idle_prompt
+# can leave amber (your move) / gray (parked) untouched and settle everything else.
 
 # ── Recursion guard ──────────────────────────────────────────────────────────
 # The auditors spawn `claude -p` judges with CLAUDE_AUDIT_NESTED=1; those judges
@@ -38,21 +49,27 @@ amber='\033]11;#5a3d00\007'
 gray='\033]11;#444444\007'
 reset='\033]111\007'
 
+# STATE       = semantic state recorded after a successful paint (drives the idle-settle
+#               guard below). IDLE_SETTLE = the idle_prompt path: settle the pane to calm
+#               UNLESS it is amber (your move) or parked — see the guard.
+STATE=""
+IDLE_SETTLE=""
 case "$1" in
-  engaged) OSC="$navy"  ;;
-  parked)  OSC="$gray"  ;;
-  amber)   OSC="$amber" ;;
-  authz)   OSC="$amber" ;;
+  engaged) OSC="$navy";  STATE="engaged" ;;
+  parked)  OSC="$gray";  STATE="parked"  ;;
+  amber)   OSC="$amber"; STATE="amber"   ;;
+  authz)   OSC="$amber"; STATE="amber"   ;;
   blocked)
     STDIN_JSON=$(cat 2>/dev/null)
     NOTIF_TYPE=$(printf '%s' "$STDIN_JSON" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('notification_type',''))" 2>/dev/null)
     case "$NOTIF_TYPE" in
-      permission_prompt) OSC="$amber" ;;  # amber — waiting for a decision
-      auth_success)      OSC="$navy"  ;;  # navy  — permission granted, back to work
+      permission_prompt) OSC="$amber"; STATE="amber"   ;;  # amber — waiting for a decision
+      auth_success)      OSC="$navy";  STATE="engaged" ;;  # navy  — permission granted, back to work
+      idle_prompt)       OSC="$reset"; STATE="reset"; IDLE_SETTLE=1 ;;  # turn genuinely ended + 60s idle
       *)                 exit 0 ;;
     esac
     ;;
-  done|reset) OSC="$reset" ;;
+  done|reset) OSC="$reset"; STATE="reset" ;;
   *)          exit 0 ;;
 esac
 
@@ -86,8 +103,24 @@ done
 TTY="${CC_COLOR_TTY:-${SSH_TTY:-$CLAUDE_TTY}}"
 [ -n "$TTY" ] && [ -w "$TTY" ] || exit 0
 
-# ── Debounce, then paint ─────────────────────────────────────────────────────
 SAFE=$(printf '%s' "$TTY" | tr '/' '_')
+STATE_FILE="/tmp/cc-colorstate-${SAFE}"
+
+# ── idle-settle guard ────────────────────────────────────────────────────────
+# idle_prompt fires 60s after a turn genuinely ends with the user not yet responding.
+# Settle the pane down to the calm profile default — UNLESS it is explicitly amber (still
+# waiting on the user) or gray/parked (manually held): those must survive going idle.
+# Everything else settles, INCLUDING a pane with no state on record yet — suppress ONLY
+# the preserve-set, don't settle only a known 'engaged'. Otherwise a pane whose navy was
+# painted before this state-tracking existed (no state file) would stay stuck on
+# working-navy forever, never settling when the session goes idle.
+if [ -n "$IDLE_SETTLE" ]; then
+  case "$(cat "$STATE_FILE" 2>/dev/null)" in
+    amber|parked) exit 0 ;;   # your move / manually parked -> leave the pane as-is
+  esac
+fi
+
+# ── Debounce, then paint ─────────────────────────────────────────────────────
 DEBOUNCE_FILE="/tmp/cc-color-${SAFE}"
 STAMP="$$-$1-$(date +%s%N 2>/dev/null || date +%s)"
 printf '%s' "$STAMP" > "$DEBOUNCE_FILE" 2>/dev/null
@@ -95,4 +128,5 @@ sleep 0.3
 [ "$(cat "$DEBOUNCE_FILE" 2>/dev/null)" != "$STAMP" ] && exit 0
 
 printf '%b' "$OSC" > "$TTY"
+printf '%s' "$STATE" > "$STATE_FILE" 2>/dev/null
 exit 0
