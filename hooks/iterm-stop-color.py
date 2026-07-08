@@ -8,13 +8,22 @@ This hook has exactly two outcomes:
   - (nothing) Not waiting -> leave the pane on working-navy and return.
 
 It DELIBERATELY never fires reset. "Turn done, settle to the calm profile default" is
-owned by the idle_prompt Notification (iterm-session-color.sh), which fires 60s after a
+owned by the idle_prompt Notification (iterm-session-color.sh), which fires ~60s after a
 turn GENUINELY ends with the user not responding — and, unlike Stop, never during an
 auditor-forced continuation (the session isn't idle then). Firing reset on Stop painted
 "done" onto panes that an auditor immediately sent back to work, with no path back to
-navy. Moving it to idle_prompt fixes that at the root and handles pending background
-tasks for free: a pending task keeps the session non-idle, so idle_prompt (and thus the
-settle-to-reset) simply doesn't fire until the work is actually finished.
+navy; moving it to idle_prompt fixes that at the root.
+
+BACKGROUND SUBAGENTS. As of Claude Code v2.1.198, subagents run in the BACKGROUND by
+default. idle_prompt fires ~60s after the MAIN thread goes idle EVEN WHILE a background
+subagent is still running (measured directly: idle_prompt fired with a `sleep 120`
+subagent still in-flight) — so it is NOT "handled for free," and a naive settle would
+paint "done" onto a pane that is still working. To prevent that, this Stop hook maintains
+a per-session marker `/tmp/cc-bgpending-<session_id>` from the Stop input's
+`background_tasks` (which DOES list running subagents, `type:"subagent"/status:"running"`).
+iterm-session-color.sh's idle-settle reads that marker — both events carry session_id —
+and stays working-navy while it exists. The marker self-clears on the auto-continue Stop
+(`background_tasks=[]`) that fires when the last subagent finishes.
 
 "Waiting" is semantic, judged by Haiku (via _audit_common.run_judge): a keyword match
 can't tell "Still need your two calls" (a real request, no '?') from "Enjoy the harness"
@@ -29,6 +38,7 @@ GUARD:
     Haiku call below spawns one, and its own Stop must not re-enter here.
 """
 
+import os
 import subprocess
 import sys
 
@@ -41,6 +51,54 @@ except Exception as _e:
 COLOR_SCRIPT = str(ac.HOOKS_DIR / "iterm-session-color.sh")
 HAIKU_TIMEOUT_SEC = 20
 _MSG_TAIL_CHARS = 2000
+
+# Per-session background-pending marker — the bridge that keeps a pane working-navy while
+# a background subagent runs (see the module docstring). Keyed on session_id because that
+# is the only field carried by BOTH the Stop input (which lists background_tasks) and the
+# idle_prompt Notification (whose payload has no background field).
+_BG_MARKER = "/tmp/cc-bgpending-%s"
+
+# A background task counts as "still pending" unless its status is one of these terminal
+# values. Unknown/blank status -> treated as pending (bias toward navy: never prematurely
+# calm a pane that might still be working).
+_TERMINAL_STATUS = {
+    "completed", "complete", "failed", "cancelled", "canceled", "killed",
+    "error", "errored", "done", "succeeded", "success", "timeout", "timed_out",
+}
+
+
+def has_pending_background(hook_input: dict) -> bool:
+    """True if a background task (e.g. a v2.1.198+ background subagent) is still running,
+    so the session will auto-continue when it finishes and the pane must stay working-navy.
+    Reads the Stop input's `background_tasks` (each {id, type, status, ...}); `session_crons`
+    (scheduled future jobs) do NOT count — they aren't active now."""
+    tasks = hook_input.get("background_tasks") or []
+    if not isinstance(tasks, list):
+        return False
+    return any(
+        isinstance(t, dict) and str(t.get("status", "")).strip().lower() not in _TERMINAL_STATUS
+        for t in tasks
+    )
+
+
+def update_bg_marker(hook_input: dict) -> None:
+    """Maintain the per-session background-pending marker on every stop: create it while
+    background work is pending, remove it once it clears. iterm-session-color.sh's
+    idle-settle skips the reset while this file exists, so a pane with running subagents
+    stays working-navy instead of falsely settling to 'done'. Fail-open (never raises)."""
+    sid = hook_input.get("session_id") or ""
+    if not sid:
+        return
+    path = _BG_MARKER % sid
+    try:
+        if has_pending_background(hook_input):
+            open(path, "w").close()
+        else:
+            os.remove(path)
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass
 
 JUDGE_PROMPT = """\
 You are classifying the FINAL message Claude sent to the user at the end of its turn.
@@ -110,6 +168,10 @@ def main() -> int:
 
     hook_input = ac.read_stdin_json()
 
+    # Keep the background-pending marker current on EVERY stop (before any early return),
+    # so the idle-settle in iterm-session-color.sh knows whether a subagent is still running.
+    update_bg_marker(hook_input)
+
     # Use the last_assistant_message Claude Code passes in the hook input. Reading it from
     # the transcript instead races the async transcript write: at Stop time the final text
     # often isn't flushed yet, so the last transcript entry is the preceding tool_use marker
@@ -135,8 +197,8 @@ def main() -> int:
         _fire("amber")
     # else: do NOTHING — a not-waiting stop leaves the pane on working-navy. The
     # "turn done, settle to calm" reset is owned by the idle_prompt Notification (see the
-    # module docstring / iterm-session-color.sh), which fires only when the turn GENUINELY
-    # ended and the user has been idle 60s — never during an auditor-forced continuation.
+    # module docstring / iterm-session-color.sh), gated by the background-pending marker
+    # maintained above so it never settles a pane whose subagents are still running.
     return 0
 
 

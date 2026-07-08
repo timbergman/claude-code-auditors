@@ -20,7 +20,8 @@
 #   parked   gray  #444444 — cc-park: manually held for follow-up
 #   blocked  amber/navy/   — Notification, routed by notification_type:
 #            reset            permission_prompt->amber, auth_success->navy,
-#                             idle_prompt->settle to reset (unless amber/parked; see below)
+#                             idle_prompt->settle to reset (unless amber/parked or a
+#                             background subagent is still running; see the guard below)
 #   done|    profile bg    — SessionEnd / full stop: OSC 111 drops the override so the
 #   reset                    pane reverts to its profile default (no hardcoded colour).
 #
@@ -35,6 +36,8 @@
 # window ensures only the last fire actually writes — eliminates flashing.
 # State file (/tmp/cc-colorstate-<tty>): the last state actually painted, so idle_prompt
 # can leave amber (your move) / gray (parked) untouched and settle everything else.
+# Background marker (/tmp/cc-bgpending-<session_id>): written by iterm-stop-color.py while a
+# background subagent is running, so idle_prompt stays working-navy instead of settling.
 
 # ── Recursion guard ──────────────────────────────────────────────────────────
 # The auditors spawn `claude -p` judges with CLAUDE_AUDIT_NESTED=1; those judges
@@ -62,6 +65,7 @@ case "$1" in
   blocked)
     STDIN_JSON=$(cat 2>/dev/null)
     NOTIF_TYPE=$(printf '%s' "$STDIN_JSON" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('notification_type',''))" 2>/dev/null)
+    SID=$(printf '%s' "$STDIN_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin).get('session_id') or '')" 2>/dev/null)
     case "$NOTIF_TYPE" in
       permission_prompt) OSC="$amber"; STATE="amber"   ;;  # amber — waiting for a decision
       auth_success)      OSC="$navy";  STATE="engaged" ;;  # navy  — permission granted, back to work
@@ -107,14 +111,18 @@ SAFE=$(printf '%s' "$TTY" | tr '/' '_')
 STATE_FILE="/tmp/cc-colorstate-${SAFE}"
 
 # ── idle-settle guard ────────────────────────────────────────────────────────
-# idle_prompt fires 60s after a turn genuinely ends with the user not yet responding.
-# Settle the pane down to the calm profile default — UNLESS it is explicitly amber (still
-# waiting on the user) or gray/parked (manually held): those must survive going idle.
-# Everything else settles, INCLUDING a pane with no state on record yet — suppress ONLY
-# the preserve-set, don't settle only a known 'engaged'. Otherwise a pane whose navy was
-# painted before this state-tracking existed (no state file) would stay stuck on
-# working-navy forever, never settling when the session goes idle.
+# idle_prompt fires ~60s after the MAIN thread goes idle. Settle the pane to the calm
+# profile default — UNLESS:
+#   1. Background work is still running. A v2.1.198+ background subagent does NOT suppress
+#      idle_prompt (it fires while the subagent runs), so a naive settle would paint "done"
+#      onto a still-working pane. iterm-stop-color.py maintains a per-session marker from the
+#      Stop input's background_tasks (idle_prompt's own payload has no background field); we
+#      key on session_id, carried by both events. Marker present -> stay working-navy.
+#   2. The pane is amber (your move) or gray/parked (manually held) — those must survive
+#      going idle. Suppress ONLY the preserve-set; everything else (incl. a pane with no
+#      state file yet) settles, so a pane predating this state-tracking still calms down.
 if [ -n "$IDLE_SETTLE" ]; then
+  [ -n "$SID" ] && [ -f "/tmp/cc-bgpending-$SID" ] && exit 0   # subagents still running
   case "$(cat "$STATE_FILE" 2>/dev/null)" in
     amber|parked) exit 0 ;;   # your move / manually parked -> leave the pane as-is
   esac
