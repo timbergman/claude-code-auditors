@@ -60,8 +60,13 @@ def main() -> int:
             return 0
         resolved = str(pathlib.Path(file_path).expanduser().resolve())
         cwd = hook_input.get("cwd", "")
-        stamp, repo, title = ac.parse_session_note_name(
-            pathlib.Path(resolved).name, ac.repo_for(cwd))
+        # Prefer THIS session's already-registered repo over repo_for(cwd) when
+        # disambiguating the name. The hook `cwd` follows the Bash tool's working
+        # directory, which any `cd` moves for the rest of the session — hinting the
+        # parse with a drifted cwd drops the repo, folds it into the title, and the
+        # bogus title then drives reconcile_session_note to refile the note under
+        # whatever directory the shell wandered into. See ac.components_for_note.
+        stamp, repo, title = ac.components_for_note(session_id, resolved, cwd)
         ac.set_session_note_state(
             session_id, note_path=resolved, stamp=stamp, repo=repo, title=title)
     except Exception:

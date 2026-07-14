@@ -619,11 +619,19 @@ def session_note_filename(stamp: str, repo: str, name: str) -> str:
     return f"{stamp} - {name}{SESSION_SUFFIX}"
 
 
-def parse_session_note_name(filename: str, repo_hint: str = "") -> tuple:
+def parse_session_note_name(filename: str, repo_hint="") -> tuple:
     """Parse a session-note basename into (stamp, repo, title), robust to a title
     that itself contains ' - '. The stamp is token 0; repo is token 1 ONLY when it
-    equals repo_hint (the cwd-derived repo) — otherwise the note is old-format /
-    foreign and the whole middle is the title. Returns ('','','') if unparseable."""
+    matches a hint — otherwise the note is old-format / foreign and the whole middle
+    is the title. Returns ('','','') if unparseable.
+
+    '<stamp> - A - B' is IRREDUCIBLY ambiguous: (repo=A, title=B) and (repo='',
+    title='A - B') are both well-formed, so a hint is the only way to tell them apart.
+    That makes the hint load-bearing, and passing the WRONG one silently mangles the
+    parse rather than failing — which is exactly how notes got refiled (see
+    components_for_note). So repo_hint accepts EITHER a string or an ordered iterable
+    of candidates, first match wins: callers that know the note's own registered repo
+    pass it ahead of the cwd-derived one instead of betting on the cwd being right."""
     base = filename
     if base.endswith(SESSION_SUFFIX):
         base = base[: -len(SESSION_SUFFIX)]
@@ -633,11 +641,33 @@ def parse_session_note_name(filename: str, repo_hint: str = "") -> tuple:
     stamp = parts[0]
     rest = parts[1:]
     repo = ""
-    repo_hint = sanitize_component(repo_hint)
-    if rest and repo_hint and rest[0] == repo_hint:
+    hints = [repo_hint] if isinstance(repo_hint, str) else list(repo_hint or ())
+    hints = [h for h in (sanitize_component(x) for x in hints) if h]
+    if rest and rest[0] in hints:
         repo = rest[0]
         rest = rest[1:]
     return (stamp, repo, " - ".join(rest))
+
+
+def components_for_note(session_id: str, note_path: str, cwd: str) -> tuple:
+    """(stamp, repo, title) for a session note, for callers that have a session_id.
+
+    Prefers the session's OWN registered repo as the disambiguating hint, falling back
+    to the cwd-derived one (a genuinely new note has no state yet). Use this instead of
+    parse_session_note_name(name, repo_for(cwd)) anywhere a session_id is in hand.
+
+    WHY: cwd is not stable. The Bash tool's working directory persists for the rest of
+    the session and is propagated as the hook `cwd`, so any `cd` — into a sibling repo,
+    a scratch dir, the notes dir — moves repo_for(cwd) permanently. Hinting the parse
+    with a drifted cwd drops the repo and folds it into the title; the registrar then
+    stores that bogus title; reconcile_session_note sees it differ from the real
+    customTitle, concludes a /rename happened, and rebuilds the filename — refiling the
+    note under the drifted directory. Observed three times in a single session. A note's
+    repo is part of its identity and is already recorded; re-deriving it from wherever
+    the shell happens to be standing is the bug."""
+    state = _read_session_state(session_id) or {}
+    return parse_session_note_name(
+        pathlib.Path(note_path).name, (state.get("repo", ""), repo_for(cwd)))
 
 
 def repo_for(cwd: str) -> str:
@@ -729,10 +759,29 @@ def reconcile_session_note(session_id: str, transcript_path: str, cwd: str) -> s
         custom = sanitize_component(effective_titles(transcript_path)[0])
         if not custom or custom == state.get("title", ""):
             return ""
-        stamp = state.get("stamp") or parse_session_note_name(old_path.name, repo_for(cwd))[0]
-        if not stamp:
+        # Rebuild ONLY the title. The repo and stamp come from the note's recorded
+        # identity — NEVER from repo_for(cwd). This is a /rename sync; where the shell
+        # happens to be standing is none of its business, and a `cd` earlier in the
+        # session permanently moves cwd. Rebuilding the repo from a drifted cwd is what
+        # refiled notes under unrelated directories.
+        stamp = state.get("stamp", "")
+        repo = state.get("repo", "")
+        # Round-trip guard: only rename when our reading of the CURRENT name reproduces
+        # it exactly. If it doesn't, we do not actually know which component is the repo
+        # and which is the title, and a guess would mangle the name. Bail instead — a
+        # missed title-sync is cosmetic (the handoff skill reconciles names at close-out)
+        # where a damaged note name is real.
+        if not stamp or session_note_filename(stamp, repo, state.get("title", "")) != old_path.name:
             return ""
-        repo = state.get("repo") or repo_for(cwd)
+        # Ambiguity guard, for state written by the PRE-FIX parser (repo dropped and
+        # folded into the title, e.g. repo='', title='my-repo - my-topic'). That reading
+        # is internally self-consistent, so the round-trip above cannot catch it — and
+        # renaming on it would silently STRIP the repo from the filename. When no repo is
+        # recorded and the title still contains ' - ', the leading token may be a repo we
+        # failed to recognise: refuse to rename rather than guess. Correctly-registered
+        # notes (repo known) and unambiguous old-format ones are unaffected.
+        if not repo and " - " in state.get("title", ""):
+            return ""
         new_name = session_note_filename(stamp, repo, custom)
         new_path = old_path.parent / new_name
         if new_path == old_path:
