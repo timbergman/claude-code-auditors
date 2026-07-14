@@ -16,6 +16,9 @@
 # State machine (arg = first positional):
 #   engaged  navy  #06122e — UserPromptSubmit / PostToolUse(AskUserQuestion): working;
 #                            also iterm-stop-color on a NOT-waiting stop (see below)
+#   working  navy  #06122e — PostToolUse(*): a MAIN-THREAD tool just ran, so the session
+#                            is demonstrably working -> clear a stale amber. Guarded and
+#                            no-op-fast; see the heartbeat block below.
 #   amber    amber #5a3d00 — iterm-stop-color: turn ended waiting on the user
 #   authz    amber #5a3d00 — an auditor blocked a tool; explicit authZ needed
 #   parked   gray  #444444 — cc-park: manually held for follow-up
@@ -39,6 +42,17 @@
 # it doesn't fire on a continuation. So a not-waiting stop now paints navy explicitly,
 # making Stop total: every turn boundary asserts a colour rather than inheriting one. Navy
 # is safe on Stop where reset was not — a finished turn simply settles via idle_prompt.
+#
+# WHY `working` EXISTS (the heartbeat). Stop reconciles AT a turn boundary — which leaves a
+# stale amber standing FOR THE DURATION of a long auditor-forced continuation (measured: 9
+# minutes on a pane whose amber was painted 1s before the auditor blocked). Nothing else
+# fires in that window: a queued mid-turn user message does not fire UserPromptSubmit, and
+# a blocking auditor cannot paint navy itself — it blocks ~5s in while iterm-stop-color's
+# Haiku judge is still running, so its navy would land BEFORE the amber and lose. The only
+# event available during a continuation is a tool call, so PostToolUse(*) is the heartbeat:
+# a tool ran => the model is alive => the pane must not claim "your move". This is the
+# state-derived reconciler the edge-driven design was missing, clocked by tool calls
+# because nothing else can observe "the main thread is working."
 #
 # Debounce: multiple events can race to paint the same pane in a burst. A 300ms
 # window ensures only the last fire actually writes — eliminates flashing.
@@ -65,11 +79,18 @@ reset='\033]111\007'
 #               UNLESS it is amber (your move) or parked — see the guard.
 STATE=""
 IDLE_SETTLE=""
+HEARTBEAT=""
 case "$1" in
   engaged) OSC="$navy";  STATE="engaged" ;;
   parked)  OSC="$gray";  STATE="parked"  ;;
   amber)   OSC="$amber"; STATE="amber"   ;;
   authz)   OSC="$amber"; STATE="amber"   ;;
+  working)
+    # PostToolUse(*) heartbeat. Same paint as `engaged`, but guarded + no-op-fast: it fires
+    # on EVERY tool call, and it must not clobber a LIVE amber (see the heartbeat block).
+    STDIN_JSON=$(cat 2>/dev/null)
+    OSC="$navy"; STATE="engaged"; HEARTBEAT=1
+    ;;
   blocked)
     STDIN_JSON=$(cat 2>/dev/null)
     NOTIF_TYPE=$(printf '%s' "$STDIN_JSON" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('notification_type',''))" 2>/dev/null)
@@ -129,6 +150,30 @@ STATE_FILE="/tmp/cc-colorstate-${SAFE}"
 #   2. The pane is amber (your move) or gray/parked (manually held) — those must survive
 #      going idle. Suppress ONLY the preserve-set; everything else (incl. a pane with no
 #      state file yet) settles, so a pane predating this state-tracking still calms down.
+# ── working heartbeat guard ──────────────────────────────────────────────────
+# Fires on EVERY tool call, so the checks are ordered cheapest-first and the common case
+# (pane already navy) exits before the ancestry walk's cost is compounded by the debounce
+# sleep and any JSON parse.
+#   1. Already `engaged` -> nothing to reconcile. The 99% path: no parse, no sleep, no write.
+#   2. `parked` -> a deliberate manual hold outlives a heartbeat; only a real user action
+#      (UserPromptSubmit) clears gray.
+#   3. A SUBAGENT's tool call is NOT the main thread working. `agent_id` is present in the
+#      payload ONLY inside a subagent call — measured directly (main-thread Read: absent;
+#      subagent Read: agent_id=<id>, agent_type=general-purpose; session_id and
+#      transcript_path are IDENTICAL for both, so neither discriminates). Skipping here is
+#      what lets a real question's amber survive while background subagents keep working —
+#      the whole point of amber. A malformed payload falls through to painting navy, which
+#      matches this hook's standing bias (never leave a working pane claiming "your move").
+# Only reached when the pane is NOT already navy, so the parse cost is paid ~once per turn.
+if [ -n "$HEARTBEAT" ]; then
+  case "$(cat "$STATE_FILE" 2>/dev/null)" in
+    engaged|parked) exit 0 ;;
+  esac
+  if printf '%s' "$STDIN_JSON" | python3 -c "import sys,json; sys.exit(0 if 'agent_id' in json.load(sys.stdin) else 1)" 2>/dev/null; then
+    exit 0
+  fi
+fi
+
 if [ -n "$IDLE_SETTLE" ]; then
   [ -n "$SID" ] && [ -f "/tmp/cc-bgpending-$SID" ] && exit 0   # subagents still running
   case "$(cat "$STATE_FILE" 2>/dev/null)" in
