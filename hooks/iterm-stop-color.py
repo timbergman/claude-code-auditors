@@ -1,18 +1,38 @@
 #!/usr/bin/env python3
 """iTerm2 Stop-hook color — at the end of a turn, flags whether it's the user's move.
 
-This hook has exactly two outcomes:
+This hook has exactly two outcomes, and every stop it judges paints one of them (the sole
+no-paint path is an unreadable/absent final message — no data, no opinion). Stop is the one
+event that fires at every turn boundary, which makes it the reconciliation point for the
+whole colour state machine — whatever a mid-turn painter left on the pane, the next Stop
+overrides with ground truth.
   - amber     Claude is WAITING ON THE USER — it asked a question or needs a decision /
               approval before it can continue. Fired on ANY stop (including re-entrant
               ones), so a question asked in an auditor-forced continuation still lands.
-  - (nothing) Not waiting -> leave the pane on working-navy and return.
+  - engaged   Not waiting -> working-navy.
 
-It DELIBERATELY never fires reset. "Turn done, settle to the calm profile default" is
-owned by the idle_prompt Notification (iterm-session-color.sh), which fires ~60s after a
-turn GENUINELY ends with the user not responding — and, unlike Stop, never during an
-auditor-forced continuation (the session isn't idle then). Firing reset on Stop painted
-"done" onto panes that an auditor immediately sent back to work, with no path back to
-navy; moving it to idle_prompt fixes that at the root.
+WHY NOT-WAITING PAINTS RATHER THAN NO-OPS. This branch used to return without painting,
+on the assumption that "not waiting" implies the pane is ALREADY navy. It isn't, whenever
+something painted amber EARLIER IN THE SAME TURN — and two painters do exactly that:
+  - this hook, on a re-entrant stop, when a Stop-auditor then BLOCKS and forces a
+    continuation (no UserPromptSubmit fires on a continuation, so nothing repainted navy);
+  - the sentinels (bash / blind-compliance / session-note-append-only), which fire `authz`
+    -> amber on a deny that Claude may then work around without ever asking the user.
+Amber was one-way: nothing downstream of those repainted navy, and the idle-settle holds
+amber deliberately (your move), so a working pane sat amber until the NEXT user prompt.
+Captured directly: an amber stop at 07:40:47, a session-note-auditor block 2s later, and a
+not-waiting continuation stop at 07:41:43 that painted nothing — pane stayed amber for the
+11 minutes a background subagent kept working. Painting navy here makes Stop total, which
+fixes both painters at the source rather than teaching each one to clean up after itself.
+
+It DELIBERATELY never fires reset — navy is as far as the not-waiting branch goes. "Turn
+done, settle to the calm profile default" is owned by the idle_prompt Notification
+(iterm-session-color.sh), which fires ~60s after a turn GENUINELY ends with the user not
+responding — and, unlike Stop, never during an auditor-forced continuation (the session
+isn't idle then). Firing reset on Stop painted "done" onto panes that an auditor
+immediately sent back to work, with no path back to navy; moving it to idle_prompt fixes
+that at the root. Navy here is safe where reset was not: a genuinely-finished turn lands
+on navy + state `engaged`, which idle_prompt then settles normally 60s later.
 
 BACKGROUND SUBAGENTS. As of Claude Code v2.1.198, subagents run in the BACKGROUND by
 default. idle_prompt fires ~60s after the MAIN thread goes idle EVEN WHILE a background
@@ -195,10 +215,13 @@ def main() -> int:
         # something, that stop carries stop_hook_active=True; firing here is what lets
         # that real question turn the pane amber.
         _fire("amber")
-    # else: do NOTHING — a not-waiting stop leaves the pane on working-navy. The
-    # "turn done, settle to calm" reset is owned by the idle_prompt Notification (see the
-    # module docstring / iterm-session-color.sh), gated by the background-pending marker
-    # maintained above so it never settles a pane whose subagents are still running.
+    else:
+        # Not waiting -> navy, ALWAYS. Not a no-op: this is what clears a stale amber left
+        # by an earlier painter in the same turn (see the module docstring). Never reset —
+        # "turn done, settle to calm" stays owned by the idle_prompt Notification, gated by
+        # the background-pending marker maintained above so it never settles a pane whose
+        # subagents are still running.
+        _fire("engaged")
     return 0
 
 

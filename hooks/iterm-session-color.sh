@@ -14,7 +14,8 @@
 #   OSC 111 BEL            -> reset the background to the profile default
 #
 # State machine (arg = first positional):
-#   engaged  navy  #06122e — UserPromptSubmit / PostToolUse(AskUserQuestion): working
+#   engaged  navy  #06122e — UserPromptSubmit / PostToolUse(AskUserQuestion): working;
+#                            also iterm-stop-color on a NOT-waiting stop (see below)
 #   amber    amber #5a3d00 — iterm-stop-color: turn ended waiting on the user
 #   authz    amber #5a3d00 — an auditor blocked a tool; explicit authZ needed
 #   parked   gray  #444444 — cc-park: manually held for follow-up
@@ -31,6 +32,13 @@
 # doesn't fire on an auditor continuation). So settle-to-calm is driven by the idle_prompt
 # Notification instead — it fires 60s after a turn GENUINELY ends with the user not
 # responding, and never during a continuation (the session isn't idle then).
+#
+# WHY Stop DOES fire engaged. Same continuation, opposite direction: an amber painted
+# earlier in a turn — by iterm-stop-color on a re-entrant stop, or by a sentinel's `authz`
+# deny — had no path back to navy either, because only UserPromptSubmit repaints navy and
+# it doesn't fire on a continuation. So a not-waiting stop now paints navy explicitly,
+# making Stop total: every turn boundary asserts a colour rather than inheriting one. Navy
+# is safe on Stop where reset was not — a finished turn simply settles via idle_prompt.
 #
 # Debounce: multiple events can race to paint the same pane in a burst. A 300ms
 # window ensures only the last fire actually writes — eliminates flashing.
