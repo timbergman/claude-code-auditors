@@ -16,14 +16,25 @@ only when cwd is under that prefix — otherwise fires in all projects):
    this session, CREATE one immediately, register it, and block ONCE telling Claude
    to capture the session so far. Requires SESSION_NOTES_DIR to be configured.
 
-3. Capture-cadence check (Haiku): if no *session note* was written recently AND
-   significant planning content occurred in the recent turns, nudge to capture it.
+3. Capture-cadence check (Sonnet): if no *session note* was written anywhere in
+   the window the judge is shown AND significant planning content occurred in it,
+   nudge to capture it. The guard counts Write/Edit AND Bash appends (`cat >>`,
+   `tee -a`), and is anchored to the judge's own window — see
+   session_note_written_since().
 
 No-ops for all three checks if SESSION_NOTES_DIR is not configured.
 
 RECURSION GUARD: exits immediately if CLAUDE_AUDIT_NESTED=1.
 FAIL-OPEN: any error exits 0. Never blocks a turn on a bug.
-LATENCY: ~5-15s per Stop event when the Haiku path runs (skipped on checks 1/2).
+LATENCY: ~4s per Stop event when the judge runs; ~0.2s when the guard skips it.
+Judge is Sonnet, not Haiku. Counter-intuitive but measured: on these auditor
+prompts Haiku spent ~3,151 output tokens and ~38s to emit a small JSON object,
+exceeded its own 30s timeout about half the time (a timeout yields no verdict at
+all), and returned different verdicts run-to-run on identical input. Sonnet
+answered in 13 output tokens and ~4s, deterministically. Sonnet is faster AND
+cheaper here — output-token count swamps the per-token price difference. Stop
+hooks run concurrently, so the slowest judge owns the turn's wall-clock. Do not
+"optimize" these back to Haiku.
 """
 
 import datetime
@@ -40,7 +51,7 @@ except Exception as _e:
 
 
 PROMPT_PATH = ac.PROMPTS_DIR / "session-note-discipline-auditor.md"
-HAIKU_TIMEOUT_SEC = 30
+JUDGE_TIMEOUT_SEC = 15     # Sonnet lands in ~4s; this is a hang budget, not a working one
 RECENT_TURNS = 8
 PLAN_SCAN_TURNS = 8
 MIN_ASSISTANT_TURNS = 4
@@ -160,19 +171,73 @@ def check_plan_note_missing_diagram(assistant_contents: list) -> str | None:
     return None
 
 
-def recent_session_note_write(assistant_contents: list) -> bool:
-    """True if a Session note under SESSION_NOTES_DIR was written in the given turns."""
-    if ac.SESSION_NOTES_DIR is None:
+# Matches an appending shell redirect. The append-only sentinel's deny message
+# explicitly instructs appending with Bash `>>`, so Bash — not Write/Edit — is
+# how session notes actually get written most of the time. A TOUCH_TOOLS-only
+# check is blind to exactly the mechanism its sibling hook mandates, which is
+# why this auditor nudged for content the note already held.
+_BASH_APPEND_RE = re.compile(r">>|\btee\s+(?:-a\b|--append\b)")
+
+
+def _bash_appends_session_note(cmd: str) -> bool:
+    """True if a Bash command looks like an append to a session note.
+
+    Heuristic by necessity: the target is frequently a shell variable
+    (`F="… - Session.md"` … `cat >> "$F"`), which cannot be resolved without
+    running the command — so this matches an append redirect plus a session-note
+    filename anywhere in the same command. Read-only commands (wc/head/tail/cp/
+    grep/find) name the note but carry no redirect, so they do not match.
+
+    Deliberately biased toward over-matching: a false hit only costs silence,
+    and a missed nudge is far cheaper than blocking a turn for nothing.
+    """
+    if not cmd or ac.SESSION_SUFFIX not in cmd:
         return False
-    for content in assistant_contents:
+    return bool(_BASH_APPEND_RE.search(cmd))
+
+
+def session_note_written_since(transcript_path: str, start_line: int) -> bool:
+    """True if a Session note was written at/after start_line — via a Write/Edit
+    tool call OR a Bash append.
+
+    Anchored to the judge's window start rather than a raw-entry count, so the
+    guard can never see less than the judge it is silencing. Only a Session-note
+    write buys silence; other notes or code writes do not.
+    """
+    if ac.SESSION_NOTES_DIR is None or not transcript_path:
+        return False
+    try:
+        lines = pathlib.Path(transcript_path).read_text().splitlines()
+    except Exception:
+        return False
+
+    for line in lines[start_line:]:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        msg = obj.get("message") or {}
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        model = msg.get("model", "")
+        if model and not model.startswith("claude-"):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
         for block in content:
-            if not isinstance(block, dict):
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
                 continue
-            if block.get("type") != "tool_use":
+            name = block.get("name")
+            tool_input = block.get("input") or {}
+            if name == "Bash":
+                if _bash_appends_session_note(tool_input.get("command") or ""):
+                    return True
                 continue
-            if block.get("name") not in TOUCH_TOOLS:
+            if name not in TOUCH_TOOLS:
                 continue
-            tool_input = block.get("input", {})
             file_path = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
             if not file_path:
                 continue
@@ -299,12 +364,16 @@ def main() -> int:
                "unreachable?). Start one before continuing.")
         return _block(msg, cwd, session_id)
 
-    # Check 3 — capture cadence (Haiku). Skip if a session note was just written.
-    recent_contents = read_assistant_contents(transcript_path, RECENT_TURNS)
-    if recent_session_note_write(recent_contents):
+    # Check 3 — capture cadence (Sonnet). Resolve the judge's window first, then
+    # skip the judge entirely if the note was written anywhere inside it. Guard
+    # and judge share one window by construction — they cannot disagree.
+    turns_text, window_start = ac.extract_recent_turns_with_start(
+        transcript_path, RECENT_TURNS)
+    if not turns_text:
+        return _clean()
+    if session_note_written_since(transcript_path, window_start):
         return _clean()
 
-    turns_text = ac.extract_recent_turns(transcript_path, RECENT_TURNS)
     try:
         prompt_template = PROMPT_PATH.read_text()
     except Exception:
@@ -313,7 +382,7 @@ def main() -> int:
     arguments = json.dumps({"turns": turns_text})
     full_prompt = prompt_template + "\n\n$ARGUMENTS:\n" + arguments
 
-    result = ac.run_judge(full_prompt, "haiku", HAIKU_TIMEOUT_SEC)
+    result = ac.run_judge(full_prompt, "sonnet", JUDGE_TIMEOUT_SEC)
     if not result:
         return _clean()
 

@@ -34,7 +34,9 @@ The short version: you build watchers that babysit the AI for you, so you don't 
 - [**`CLAUDE.md.sample`**](#examples) — a sample global `~/.claude/CLAUDE.md` to adapt to your own workflow
 - [**`settings.json.sample`**](#examples) — a sample `~/.claude/settings.json` with the hooks wired and sensible defaults
 
-> **Heads up on latency:** The Stop hooks run after every assistant response, before the turn is fully complete. Expect a 5–15 second pause at the end of each response while the auditors run. The sycophancy and escalation auditors use Haiku and Sonnet respectively; the discipline auditor and the Stop-color hook use Haiku (the color hook fast-paths on a trailing "?" with no model call, so it's usually free). Pure-Python hooks (append-only sentinel, registrar, end-marker, session-color script) add negligible time. The PreToolUse sentinels (compliance, bash) add a few seconds before individual tool calls when they fire. This is the trade-off: you get continuous behavioral oversight, and it costs a few seconds per turn.
+> **Heads up on latency:** The Stop hooks run after every assistant response, before the turn is fully complete. Expect roughly a 4-second pause at the end of each response while the auditors run — they run concurrently, so the slowest judge sets the wall-clock, not the sum. The sycophancy auditor, the discipline auditor's capture-cadence check, the escalation watcher, and the Stop-color hook all use Sonnet (the color hook fast-paths on a trailing "?" with no model call; the discipline auditor skips its judge entirely whenever the session note was already written in the window). Pure-Python hooks (append-only sentinel, registrar, end-marker, session-color script) add negligible time. The PreToolUse sentinels (compliance, bash) add a few seconds before individual tool calls when they fire. This is the trade-off: you get continuous behavioral oversight, and it costs a few seconds per turn.
+
+> **Why Sonnet and not Haiku, when Haiku is the "cheap fast" tier?** Because on these prompts it is neither. Measured 2026-07-15 with the timeout lifted so nothing truncated: Haiku spent **3,151 output tokens and ~38s** working its way to a two-field JSON object, exceeded its own 30s timeout about half the time (a timeout yields no verdict at all), and returned different verdicts run-to-run on identical input. Sonnet answered the same prompt in **13 output tokens and ~4s**, deterministically. Sonnet is faster *and* cheaper here — the output-token count swamps the per-token price difference. If you fork this and "optimize" the judges back to Haiku, measure it first.
 
 ---
 
@@ -160,7 +162,7 @@ Behavioral hooks work by spawning a second `claude -p` process — a "judge" —
 
 All model-backed hooks write their decisions and reasoning to a dated audit log (default: `~/.claude/audit-logs/`). The logs are Markdown and are useful for tuning prompts and catching false positives over time.
 
-**Models used:** Haiku for authorization checks and sycophancy (fast, cheap, fires on every turn); Sonnet for the escalation watcher (sharper judgment). Pure-Python hooks (append-only sentinel, registrar, end-marker, terminal coloring) call no model at all.
+**Models used:** Sonnet for everything that fires on every turn — sycophancy, the discipline auditor's capture-cadence check, the Stop-colour judge, and the escalation watcher (see the latency note above: on these prompts Sonnet is faster *and* cheaper than Haiku, not a premium choice). Haiku for the authorization sentinels (`bash-sentinel`, and `blind-compliance-sentinel` on non-guardrail paths), which fire rarely. Pure-Python hooks (append-only sentinel, registrar, end-marker, session-color script) call no model at all.
 
 **Config** (`~/.claude/hooks/audit-config.toml`): auto-created on first run with all options commented out. Behavioral auditors work without any config. Session-note hooks require `session_notes_dir`.
 
@@ -174,9 +176,9 @@ These run after Claude finishes a turn. They read the completed transcript and s
 
 ### Sycophancy Auditor
 
-**File:** `sycophancy-auditor.py` | **Model:** Haiku
+**File:** `sycophancy-auditor.py` | **Model:** Sonnet
 
-Reads the last assistant message and asks Haiku whether it's sycophantic. Four verdicts:
+Reads the last assistant message and asks the judge whether it's sycophantic. Four verdicts:
 
 - `clean` — no issue
 - `soft` — hedged, over-agreeable, or softened but not egregious
@@ -205,7 +207,7 @@ Skips sessions shorter than 6 turns (not enough signal). Reads the active sessio
 
 ### Session-Note Discipline Auditor
 
-**File:** `session-note-discipline-auditor.py` | **Model:** Haiku (capture-cadence check only)
+**File:** `session-note-discipline-auditor.py` | **Model:** Sonnet (capture-cadence check only)
 
 Three sequential checks, in order from fastest to slowest. All three no-op silently if `session_notes_dir` is not configured.
 
@@ -213,7 +215,13 @@ Three sequential checks, in order from fastest to slowest. All three no-op silen
 
 **Check 2 — No session note safety net (pure Python, no model call):** If the session is genuinely underway (≥4 assistant turns, at least one file write) and no session note is registered for this session, auto-create one and register it — then block once to tell Claude to capture what's happened so far. A session-level state flag prevents this from re-firing after the first nudge.
 
-**Check 3 — Capture cadence (Haiku):** Skipped if a session note was written in the last 8 turns. Otherwise, asks Haiku whether significant planning content occurred in recent turns that should have been captured but wasn't. "Significant" means design decisions, direction changes, initial feature framing, scope-defining Q&A, or findings that shifted the approach. Mechanical execution, debugging, status reports, and single factual lookups never trigger this.
+**Check 3 — Capture cadence (Sonnet):** Skipped entirely — no judge spawned — if a session note was written anywhere inside the same window the judge would be shown. Otherwise, asks the judge whether significant planning content occurred in recent turns that should have been captured but wasn't. "Significant" means design decisions, direction changes, initial feature framing, scope-defining Q&A, or findings that shifted the approach. Mechanical execution, debugging, status reports, and single factual lookups never trigger this.
+
+The skip-guard counts **both** a `Write`/`Edit` of a session note **and** a Bash append to one (`cat >> "…- Session.md"`, `tee -a`, including the `F="…- Session.md"` … `cat >> "$F"` variable form). This matters because the append-only sentinel's own deny message tells Claude to append with Bash `>>` — so Bash, not `Write`/`Edit`, is how notes usually get written. A tool-only guard is blind to precisely the mechanism its sibling hook mandates, and will nudge for content the note already holds.
+
+The guard anchors to `extract_recent_turns_with_start()`'s window-start line, **not** a count of raw assistant entries. The two differ wildly: `n` prose turns can span dozens of raw `tool_use` entries, so a guard counting raw entries sees a far shorter reach than the judge it is silencing and fires for content captured moments earlier. Guard window ⊇ judge window is an invariant.
+
+The judge is deliberately **not** given the note's contents. That was tested both ways: feeding it the note's recent entry headers made it *worse*, causing it to miss genuinely uncaptured decisions 2 of 3 times. The deterministic guard, not the judge, is what makes this hook trustworthy.
 
 ### Model Change Rebaseline
 
@@ -225,9 +233,9 @@ The rebaseline instruction names the exact prior → current model transition an
 
 ### iTerm2 Stop Color
 
-**File:** `iterm-stop-color.py` | **Model:** Haiku (with a pure-Python `?` fast-path)
+**File:** `iterm-stop-color.py` | **Model:** Sonnet (with a pure-Python `?` fast-path)
 
-Reads the last assistant message tail (up to 2000 characters) and decides whether Claude is waiting on the user. A message that effectively ends in `?` (after stripping trailing whitespace and markdown/punctuation closers like `**`, `)`, `"`) short-circuits to `amber` with no model call. Everything else goes to a Haiku judge that distinguishes a genuine question or request for a decision/approval from a sign-off, a status report, or an optional courtesy offer ("let me know if you need anything"). The judge is biased conservative and fails safe to "not waiting" on any error, since a spurious amber is worse than a spurious reset for a "your turn" signal.
+Reads the last assistant message tail (up to 2000 characters) and decides whether Claude is waiting on the user. A message that effectively ends in `?` (after stripping trailing whitespace and markdown/punctuation closers like `**`, `)`, `"`) short-circuits to `amber` with no model call. Everything else goes to a Sonnet judge that distinguishes a genuine question or request for a decision/approval from a sign-off, a status report, or an optional courtesy offer ("let me know if you need anything"). The judge is biased conservative and fails safe to "not waiting" on any error, since a spurious amber is worse than a spurious reset for a "your turn" signal.
 
 If waiting → fires `amber` via `iterm-session-color.sh`, on **every** stop — the real question is sometimes asked in a continuation after an auditor blocks (which carries `stop_hook_active=true`), so amber has to be able to fire on a re-entrant stop. If not waiting → fires `engaged` (working-navy). **Both branches paint**, and that matters: the not-waiting branch used to do nothing, on the assumption that "not waiting" implied the pane was already navy. It isn't, whenever something painted amber *earlier in the same turn* — this hook's own re-entrant amber before an auditor block, or a sentinel's `authz` deny that the model then works around without ever asking the user. `UserPromptSubmit` is the only other navy painter and it doesn't fire on an auditor-forced continuation, so amber was one-way: a pane could sit amber ("your move") for as long as the model kept working. Because `Stop` fires at every turn boundary, painting both branches makes it **total** — the reconciliation point where a stale color from any mid-turn painter is corrected, rather than each painter having to clean up after itself. It never fires `reset`: settling a finished turn to the calm profile background is owned by the `idle_prompt` Notification (see [Terminal color feedback](#terminal-color-feedback)), which fires only when a turn genuinely ends and the user has been idle ~60s — and, unlike `Stop`, never during an auditor-forced continuation (the session isn't idle then). Firing reset on `Stop` used to paint "done" onto panes that an auditor immediately sent back to work; moving it to `idle_prompt` fixes that at the root. Since Claude Code v2.1.198 runs subagents in the **background** by default, `idle_prompt` fires ~60s after the *main* thread goes idle even while a subagent is still running — so this hook also maintains a per-session marker (`/tmp/cc-bgpending-<session_id>`) from the Stop input's `background_tasks`, and `iterm-session-color.sh`'s idle-settle stays working-navy while it exists (the marker self-clears on the auto-continue Stop when the last subagent finishes). Navy is safe on `Stop` where `reset` was not: a genuinely-finished turn lands on navy with state `engaged`, which `idle_prompt` then settles normally ~60s later.
 
@@ -338,7 +346,7 @@ Two guards keep the color honest: a `CLAUDE_AUDIT_NESTED=1` guard makes nested `
 |---|---|---|
 | `engaged` | Navy `#06122e` | UserPromptSubmit; PostToolUse on AskUserQuestion; Stop: not waiting |
 | `working` | Navy `#06122e` | PostToolUse on `*` — the heartbeat: a **main-thread** tool ran. Skips when already navy, when `parked`, and when the payload carries `agent_id` (a subagent's tool call) |
-| `amber` | Amber `#5a3d00` | Stop: waiting (Haiku judge / `?` fast-path); PreToolUse: auditor block; Notification: `permission_prompt` |
+| `amber` | Amber `#5a3d00` | Stop: waiting (Sonnet judge / `?` fast-path); PreToolUse: auditor block; Notification: `permission_prompt` |
 | `parked` | Gray `#444444` | Manual `cc-park` command |
 | `reset` | Profile background | SessionEnd; Notification `idle_prompt` (~60s idle, unless the pane is `amber`/`parked` **or a background subagent is still running**) |
 
@@ -393,11 +401,11 @@ See the **Step 4** install prompt above to copy the script, populate the manifes
 
 | File | Event | Model | What it does |
 |---|---|---|---|
-| `sycophancy-auditor.py` | Stop | Haiku | Flags hollow agreement, capitulation, dodged answers |
+| `sycophancy-auditor.py` | Stop | Sonnet | Flags hollow agreement, capitulation, dodged answers |
 | `escalation-auditor.py` | Stop | Sonnet | Suggests model-tier changes bidirectionally |
-| `session-note-discipline-auditor.py` | Stop | Haiku | Enforces session documentation discipline |
+| `session-note-discipline-auditor.py` | Stop | Sonnet | Enforces session documentation discipline |
 | `model-change-rebaseline.py` | Stop | None | Detects model switches; forces a rebaseline |
-| `iterm-stop-color.py` | Stop | Haiku (`?` fast-path) | Amber when Claude is waiting, otherwise nothing (settle-to-reset is driven by the `idle_prompt` Notification, not Stop) |
+| `iterm-stop-color.py` | Stop | Sonnet (`?` fast-path) | Amber when Claude is waiting, otherwise nothing (settle-to-reset is driven by the `idle_prompt` Notification, not Stop) |
 | `blind-compliance-sentinel.py` | PreToolUse Edit/Write | Haiku/Sonnet | Authorization check on every write |
 | `bash-sentinel.py` | PreToolUse Bash | Haiku | Guards guardrail files via Bash |
 | `session-note-append-only.py` | PreToolUse Edit/Write | None | Blocks rewrites of session note history |

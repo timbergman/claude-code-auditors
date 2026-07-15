@@ -228,21 +228,31 @@ def is_synthetic_user_text(text: str) -> bool:
     return text.lstrip().startswith(_SYNTHETIC_USER_PREFIXES)
 
 
-def extract_recent_turns(transcript_path: str, n: int = DEFAULT_TURNS) -> str:
-    """Last n *prose* user/assistant turns from the transcript JSONL, formatted
-    as '## ROLE\\n<text>' blocks. Uses flatten_prose, so turns that are purely
-    tool_use/tool_result activity collapse to '' and are skipped by the
-    empty-text guard below — n therefore counts real spoken turns, not raw
-    entries, and tool runs no longer consume the window. Skips assistant entries
-    whose model is not a real claude-* id."""
+def extract_recent_turns_with_start(transcript_path: str, n: int = DEFAULT_TURNS):
+    """(formatted_turns, start_line) — the last n *prose* user/assistant turns
+    from the transcript JSONL formatted as '## ROLE\\n<text>' blocks, plus the
+    transcript line index at which that window begins.
+
+    Uses flatten_prose, so turns that are purely tool_use/tool_result activity
+    collapse to '' and are skipped by the empty-text guard below — n therefore
+    counts real spoken turns, not raw entries, and tool runs no longer consume
+    the window. Skips assistant entries whose model is not a real claude-* id.
+
+    start_line lets a caller scan the SAME span a judge is shown. Any guard that
+    must not disagree with the judge it silences — e.g. "was the session note
+    written inside this window?" — has to anchor to this index. Counting raw
+    entries instead spans a far shorter reach, because one prose turn can cover
+    dozens of tool_use entries; that mismatch made the session-note auditor nudge
+    for content the note already held.
+    """
     if not transcript_path:
-        return ""
+        return ("", 0)
     try:
         lines = pathlib.Path(transcript_path).read_text().splitlines()
     except Exception:
-        return ""
+        return ("", 0)
     entries = []
-    for line in lines:
+    for i, line in enumerate(lines):
         if not line.strip():
             continue
         try:
@@ -265,9 +275,18 @@ def extract_recent_turns(transcript_path: str, n: int = DEFAULT_TURNS) -> str:
         if role == "user" and is_synthetic_user_text(text):
             continue
         if text:
-            entries.append((role, text))
+            entries.append((i, role, text))
     tail = entries[-n:]
-    return "\n\n".join(f"## {role.upper()}\n{text}" for role, text in tail)
+    if not tail:
+        return ("", 0)
+    return ("\n\n".join(f"## {role.upper()}\n{text}" for _, role, text in tail),
+            tail[0][0])
+
+
+def extract_recent_turns(transcript_path: str, n: int = DEFAULT_TURNS) -> str:
+    """Last n prose turns, formatted. Thin wrapper — see
+    extract_recent_turns_with_start for the window semantics."""
+    return extract_recent_turns_with_start(transcript_path, n)[0]
 
 
 def extract_last_assistant_message(transcript_path: str) -> str:

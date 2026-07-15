@@ -45,7 +45,7 @@ iterm-session-color.sh's idle-settle reads that marker — both events carry ses
 and stays working-navy while it exists. The marker self-clears on the auto-continue Stop
 (`background_tasks=[]`) that fires when the last subagent finishes.
 
-"Waiting" is semantic, judged by Haiku (via _audit_common.run_judge): a keyword match
+"Waiting" is semantic, judged by Sonnet (via _audit_common.run_judge): a keyword match
 can't tell "Still need your two calls" (a real request, no '?') from "Enjoy the harness"
 (a sign-off). A trailing '?' short-circuits to amber with no model call. The judge is
 non-deterministic (no temperature control on `claude -p`), so it is biased conservative;
@@ -55,7 +55,7 @@ Navy itself is only ever set by UserPromptSubmit / auth_success — never here.
 
 GUARD:
   - CLAUDE_AUDIT_NESTED=1 -> exit 0. Never run inside a judge subprocess; the
-    Haiku call below spawns one, and its own Stop must not re-enter here.
+    judge call below spawns one, and its own Stop must not re-enter here.
 """
 
 import os
@@ -69,7 +69,12 @@ except Exception as _e:
     sys.exit(0)
 
 COLOR_SCRIPT = str(ac.HOOKS_DIR / "iterm-session-color.sh")
-HAIKU_TIMEOUT_SEC = 20
+# Sonnet, not Haiku: Stop hooks run concurrently, so the slowest one owns the
+# turn's wall-clock. Haiku spent ~38s and 3,151 output tokens emitting a small
+# JSON object on a comparable auditor prompt (Sonnet: ~4s, 13 tokens), so a Haiku
+# judge here silently set the floor for EVERY stop no matter how fast the sibling
+# auditors got. Sonnet is faster and cheaper here.
+JUDGE_TIMEOUT_SEC = 15
 _MSG_TAIL_CHARS = 2000
 
 # Per-session background-pending marker — the bridge that keeps a pane working-navy while
@@ -166,19 +171,19 @@ def ends_with_question(text: str) -> bool:
     amber instantly with no model call. Strips trailing whitespace + markdown /
     punctuation closers first, because messages end on '?**', '?)', '?"' far more
     often than on a bare '?'. Anything this misses (a full sentence after the
-    question) falls through to the Haiku judge."""
+    question) falls through to the model judge."""
     if not text:
         return False
     return text.rstrip().rstrip('*_`~"\')]}>. \t\r\n').endswith("?")
 
 
-def is_waiting_via_haiku(text: str) -> bool:
+def is_waiting_via_judge(text: str) -> bool:
     """Semantic judgement. Fails safe to False on any judge error: a spurious
     amber is worse than a spurious reset for a 'your turn' signal, and the judge
     is non-deterministic, so we bias conservative."""
     if not text:
         return False
-    result = ac.run_judge(JUDGE_PROMPT % text[-_MSG_TAIL_CHARS:], "haiku", HAIKU_TIMEOUT_SEC)
+    result = ac.run_judge(JUDGE_PROMPT % text[-_MSG_TAIL_CHARS:], "sonnet", JUDGE_TIMEOUT_SEC)
     return bool(result.get("waiting"))
 
 
@@ -209,7 +214,7 @@ def main() -> int:
     if not last_msg:
         return 0
 
-    if ends_with_question(last_msg) or is_waiting_via_haiku(last_msg):
+    if ends_with_question(last_msg) or is_waiting_via_judge(last_msg):
         # Question / request -> amber, on EVERY stop (including re-entrant ones). When an
         # auditor blocks and the continuation is where Claude actually asks the user
         # something, that stop carries stop_hook_active=True; firing here is what lets
