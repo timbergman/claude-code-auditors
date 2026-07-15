@@ -12,13 +12,34 @@ check whether the write was explicitly authorized. Pure reads of a guardrail fil
 
 JUDGE: Sonnet. Every path that reaches the judge here is a guardrail write — the
 same tier blind-compliance-sentinel already escalates to Sonnet — so Haiku was
-never the right call by the harness's own policy. It was also actively harmful:
-fail-closed means a judge timeout IS a deny, and Haiku exceeded a 30s timeout
-roughly half the time on these prompts (measured 2026-07-15: ~3,151 output
-tokens, ~38s, to emit a small JSON object), so roughly half of the user's
-*authorized* guardrail Bash writes were denied for no reason but judge latency.
-Sonnet answers in ~4s and 13 output tokens — faster, cheaper, and it turns a
-coin-flip gate back into a gate.
+never the right call by the harness's own policy. It was also harmful: fail-closed
+means a judge timeout IS a deny, so judge latency alone silently refuses
+authorized writes. Measured against one machine's audit logs (all bash-sentinel
+verdicts ever logged, 2026-07-15): 233 authorized / 36 unauthorized / **12
+fail-closed (judge error)** — a **4.3% judge-error rate**, each one an automatic
+deny regardless of the true answer. Sonnet answers in ~4s and 13 output tokens.
+
+CALIBRATION NOTE — do not repeat this mistake: the first version of this comment
+claimed ~50%, extrapolated from Haiku's timeout rate on the SESSION-NOTE AUDITOR's
+prompt (~4,651 tokens, where Haiku genuinely does blow 30s about half the time).
+This hook's prompt is ~975 tokens, so Haiku rambled far less and timed out far
+less. The logs put the real rate at 4.3%, ~10x lower. Measure the hook you are
+actually changing.
+
+EVIDENCE WINDOW — deliberately NOT anchored. This hook builds authorization
+evidence from extract_recent_turns() (last 6 prose turns), NOT the durable
+extract_anchored_context() that blind-compliance-sentinel uses. That asymmetry is
+intentional and was re-examined on 2026-07-15 and KEPT. blind-compliance gates
+EVERY write, where a last-N window starves a long autonomous run constantly; this
+hook gates only guardrail Bash writes — rare and high-stakes — so a narrow window
+that demands a RECENT go-signal is the correct posture, not a bug. The audit logs
+back this: of 36 'unauthorized' denies, nearly all are correct catches of real
+blind compliance or scope drift (e.g. a `cp` that deployed to ~/.claude/hooks/
+right after the user said "without deploying"), and one is literally the sentinel
+catching the assistant claiming an authorization "not present in the visible
+context" — the exact habit this gate exists to guard. A durable anchor would make
+it easier for a long run to keep writing guardrails off a stale go-signal. Only
+~2 of 36 denies show anchor-loss shape. Do not "fix" this without new evidence.
 
 RECURSION GUARD: exits immediately if CLAUDE_AUDIT_NESTED=1.
 TIERED FAIL: these are guardrails, so a judge failure (timeout, missing prompt,
