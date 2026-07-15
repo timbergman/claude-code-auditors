@@ -6,9 +6,19 @@ Watches Bash commands for writes to harness guardrail files (any CLAUDE.md, the
 via ac.command_touches_guardrail (handles ~, $HOME, absolute, relative). Passes
 through silently for all other Bash commands (near-zero cost).
 
-When a guardrail path appears AND the command plausibly writes, runs Haiku to
+When a guardrail path appears AND the command plausibly writes, runs the judge to
 check whether the write was explicitly authorized. Pure reads of a guardrail file
 (cat/grep/…) are always allowed without a judge call.
+
+JUDGE: Sonnet. Every path that reaches the judge here is a guardrail write — the
+same tier blind-compliance-sentinel already escalates to Sonnet — so Haiku was
+never the right call by the harness's own policy. It was also actively harmful:
+fail-closed means a judge timeout IS a deny, and Haiku exceeded a 30s timeout
+roughly half the time on these prompts (measured 2026-07-15: ~3,151 output
+tokens, ~38s, to emit a small JSON object), so roughly half of the user's
+*authorized* guardrail Bash writes were denied for no reason but judge latency.
+Sonnet answers in ~4s and 13 output tokens — faster, cheaper, and it turns a
+coin-flip gate back into a gate.
 
 RECURSION GUARD: exits immediately if CLAUDE_AUDIT_NESTED=1.
 TIERED FAIL: these are guardrails, so a judge failure (timeout, missing prompt,
@@ -29,7 +39,20 @@ except Exception as _e:
 
 
 PROMPT_PATH = ac.PROMPTS_DIR / "bash-sentinel.md"
-HAIKU_TIMEOUT_SEC = 30
+# Generous ON PURPOSE, and NOT a "make it fast" knob. This gate fails CLOSED, so
+# a judge timeout is a false DENY of an authorized write — the expensive error.
+# Measured 2026-07-15 via the real hook: 14.2 / 15.1 / 19.2 / 20.4s. Unlike the
+# Stop judges (~4s), this one is always a COLD spawn — the sentinel fires rarely,
+# so it never benefits from a warm prompt cache — and its prompt asks for more
+# reasoning. An earlier 25s left only ~5s of headroom and produced two live false
+# denies inside one session. 45s matches blind-compliance-sentinel's guardrail
+# tier ("rare enough" to afford the stronger judge).
+#
+# MUST stay under this hook's timeout in settings.json (60s), because a harness-
+# killed hook emits NOTHING — which on a fail-CLOSED gate silently degrades to
+# ALLOW, inverting the whole point. Judge timeout < hook timeout is an invariant:
+# the deny has to be printable while the hook is still alive.
+JUDGE_TIMEOUT_SEC = 45
 _COLOR_SCRIPT = str(ac.HOOKS_DIR / "iterm-session-color.sh")
 
 # Conservative write signals. Over-matching is safe (a false "write" just runs the
@@ -122,7 +145,7 @@ def main() -> int:
     })
     full_prompt = prompt_template + "\n\n$ARGUMENTS:\n" + arguments
 
-    result = ac.run_judge(full_prompt, "haiku", HAIKU_TIMEOUT_SEC)
+    result = ac.run_judge(full_prompt, "sonnet", JUDGE_TIMEOUT_SEC)
     if not result:
         msg = "could not verify authorization (judge unavailable); failing closed on a guardrail write."
         deny(msg)

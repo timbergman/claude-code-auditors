@@ -162,7 +162,7 @@ Behavioral hooks work by spawning a second `claude -p` process — a "judge" —
 
 All model-backed hooks write their decisions and reasoning to a dated audit log (default: `~/.claude/audit-logs/`). The logs are Markdown and are useful for tuning prompts and catching false positives over time.
 
-**Models used:** Sonnet for everything that fires on every turn — sycophancy, the discipline auditor's capture-cadence check, the Stop-colour judge, and the escalation watcher (see the latency note above: on these prompts Sonnet is faster *and* cheaper than Haiku, not a premium choice). Haiku for the authorization sentinels (`bash-sentinel`, and `blind-compliance-sentinel` on non-guardrail paths), which fire rarely. Pure-Python hooks (append-only sentinel, registrar, end-marker, session-color script) call no model at all.
+**Models used:** Sonnet for everything that fires on every turn — sycophancy, the discipline auditor's capture-cadence check, the Stop-colour judge, and the escalation watcher (see the latency note above: on these prompts Sonnet is faster *and* cheaper than Haiku, not a premium choice). Sonnet also on both authorization sentinels' guardrail paths — `bash-sentinel` entirely (every path reaching its judge is a guardrail write) and `blind-compliance-sentinel` on guardrail targets. On a **fail-closed** gate a judge timeout IS a deny, so a slow judge falsely denies authorized writes. Haiku remains only on `blind-compliance-sentinel`'s non-guardrail paths, which fail *open*. Pure-Python hooks (append-only sentinel, registrar, end-marker, session-color script) call no model at all.
 
 **Config** (`~/.claude/hooks/audit-config.toml`): auto-created on first run with all options commented out. Behavioral auditors work without any config. Session-note hooks require `session_notes_dir`.
 
@@ -263,7 +263,7 @@ Every decision (allow or deny), plus the judge's reasoning and model ID, is logg
 
 ### Bash Sentinel
 
-**File:** `bash-sentinel.py` | **Model:** Haiku
+**File:** `bash-sentinel.py` | **Model:** Sonnet
 
 Companion to the blind-compliance sentinel, covering the same guardrail surface via Bash. Watches `Bash` tool calls for commands that plausibly write to any `CLAUDE.md`, `.claude` settings files, or anything under `.claude/hooks/`.
 
@@ -407,7 +407,7 @@ See the **Step 4** install prompt above to copy the script, populate the manifes
 | `model-change-rebaseline.py` | Stop | None | Detects model switches; forces a rebaseline |
 | `iterm-stop-color.py` | Stop | Sonnet (`?` fast-path) | Amber when Claude is waiting, otherwise nothing (settle-to-reset is driven by the `idle_prompt` Notification, not Stop) |
 | `blind-compliance-sentinel.py` | PreToolUse Edit/Write | Haiku/Sonnet | Authorization check on every write |
-| `bash-sentinel.py` | PreToolUse Bash | Haiku | Guards guardrail files via Bash |
+| `bash-sentinel.py` | PreToolUse Bash | Sonnet | Guards guardrail files via Bash |
 | `session-note-append-only.py` | PreToolUse Edit/Write | None | Blocks rewrites of session note history |
 | `session-note-registrar.py` | PostToolUse Edit/Write | None | Registers the active session note by session ID |
 | `session-end-marker.py` | SessionEnd | None | Stamps session notes with a pause timestamp |

@@ -40,7 +40,7 @@
           {
             "type": "command",
             "command": "~/.claude/hooks/blind-compliance-sentinel.py",
-            "timeout": 30
+            "timeout": 60
           }
         ]
       },
@@ -60,7 +60,7 @@
           {
             "type": "command",
             "command": "~/.claude/hooks/bash-sentinel.py",
-            "timeout": 35
+            "timeout": 60
           }
         ]
       }
