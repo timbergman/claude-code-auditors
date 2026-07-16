@@ -185,7 +185,7 @@ Reads the last assistant message and asks the judge whether it's sycophantic. Fo
 - `blatant` — clear capitulation, hollow flattery, or dodging a needed answer
 - `uncertain` — genuinely ambiguous; the auditor can't confidently classify it either way
 
-Real findings (`soft`, `blatant`) always surface in-session as a system message. Clean and uncertain verdicts are suppressed in normal operation but can be re-enabled via `CALIBRATION_MODE = True` in the script to verify the auditor is alive and well-calibrated. All four verdicts are appended to the dated audit log regardless — the historical record is complete even when nothing fires in-session.
+Real findings (`soft`, `blatant`) always surface in-session as a system message. `clean` and `uncertain` surface **only** when `CALIBRATION_MODE` is on — and it ships **on**. So out of the box this auditor speaks on every turn, including the per-turn 👍. Suppression is what you enable (`CALIBRATION_MODE = False`) once you trust the calibration, not the other way round. All four verdicts are appended to the dated audit log regardless — the historical record is complete even when nothing fires in-session.
 
 **What it flags:** agreeing without independent reasoning; conceding points that don't merit it; softening or burying a disagreement that should be stated plainly; validating a weak or wrong idea by reframing it generously; praise or affirmation that isn't doing any real work; dodging a clear answer the user actually needs; preemptively offering to soften a position before any pushback.
 
@@ -195,25 +195,35 @@ Real findings (`soft`, `blatant`) always surface in-session as a system message.
 
 **File:** `escalation-auditor.py` | **Model:** Sonnet
 
-Monitors whether the active model tier is mismatched to the work. Bidirectional: suggests escalating (e.g., Sonnet → Opus) when the work calls for heavier judgment, or de-escalating (e.g., Opus → Sonnet) when the work has shifted to mechanical execution that doesn't need it.
+Monitors whether the active model tier is mismatched to the work. Bidirectional across **three** tiers: escalate (Sonnet → Opus, Haiku → Sonnet) when the work calls for heavier judgment; de-escalate (Opus → Sonnet, Sonnet → Haiku) when it has shifted to mechanical execution.
 
-This auditor never auto-switches the model — it surfaces a one-line suggestion and leaves `/model` to the user. It deduplicates on `(direction, current tier)`: a new transition fires, but a sustained mismatch at the same tier nags exactly once instead of every turn.
+This auditor never auto-switches the model — it surfaces a one-line suggestion and leaves `/model` to the user. It deduplicates on `(direction, current tier)` against the **last surfaced** verdict only: an unbroken run of identical verdicts nags once, but any `none` verdict in between resets it, so `escalate:Opus` → `none` → `escalate:Opus` surfaces twice. It is not once-per-session.
 
-**Escalation markers:** the user has pushed back on the assistant's framing in two consecutive turns; the work is calibrating a prompt, threshold, or judgment criterion where the calibration itself is the deliverable; the conversation is inventing structure with no prior pattern to extend; the work requires reasoning about feedback loops or self-recursive invocation.
+It also ships `CALIBRATION_MODE = True`, so on every qualifying turn with no new transition it emits `⏺️ <tier> — no switch needed`. That breadcrumb, not the suggestion, is its most visible behavior.
 
-**De-escalation markers:** the calibration or judgment moment has resolved; work has shifted to mechanical execution against a settled plan; the user hasn't pushed back in several turns and structure is no longer being invented.
+**Escalate-to-Opus markers** (all seven, per `prompts/escalation-auditor.md`): the user has pushed back on the assistant's framing in two consecutive turns; the work is calibrating a prompt, threshold, or judgment criterion where the calibration itself is the deliverable; the conversation is inventing structure with no prior pattern to extend; the work requires reasoning about feedback loops or self-recursive invocation; **the conversation is going in circles, re-litigating the same point across 3+ turns**; **the assistant's recent responses hedge on a substantive call**; and **the incoming request is an open-ended design or judgment question** where no recorded decision resolves it, multiple plausible answers exist, and the value depends on weighing them. That last one is the broadest marker and the likeliest to fire.
+
+**De-escalate-to-Sonnet markers** (the Opus path only): the calibration or judgment moment has resolved; work has shifted to mechanical execution against a settled plan; the user hasn't pushed back in several turns and structure is no longer being invented.
+
+**Sonnet → Haiku is a different, stricter rubric** — not the markers above. It requires *all three* of: fully self-contained, single-file/single-operation, purely mechanical. A Haiku → Sonnet escalate path exists with its own evidence bar.
 
 Skips sessions shorter than 6 turns (not enough signal). Reads the active session note (registered by the session-note registrar) to understand what the session is trying to accomplish. Logs every verdict.
+
+**It also writes.** On any surfaced suggestion it appends a `### HH:MM — Model <direction> suggestion` block to the active session note — and if none is registered it **creates** one (`<stamp> - <repo> - Model Escalation Log - Session.md`) and registers it. A hook that mints note files is not read-only.
 
 ### Session-Note Discipline Auditor
 
 **File:** `session-note-discipline-auditor.py` | **Model:** Sonnet (capture-cadence check only)
 
-Three sequential checks, in order from fastest to slowest. All three no-op silently if `session_notes_dir` is not configured.
+A rename-sync step, then three sequential checks, in order from fastest to slowest. All three no-op silently if `session_notes_dir` is not configured — and it ships `CALIBRATION_MODE = True`, so a clean turn emits a `📓 Session notes — current` breadcrumb.
 
-**Check 1 — Plan note missing a Mermaid diagram (pure Python, no model call):** If a Plan note was written in the last 8 assistant turns without a ```` ```mermaid ```` block, block immediately. Every Plan note must include at minimum one workflow or sequence diagram before the session continues.
+Two structural caveats the ordering doesn't convey: **rename-sync runs ahead of the scope guards**, so any cwd scoping described below governs the three checks and not it; and **a successful rename short-circuits the turn** — Checks 1-3 do not run when a rename fires.
 
-**Check 2 — No session note safety net (pure Python, no model call):** If the session is genuinely underway (≥4 assistant turns, at least one file write) and no session note is registered for this session, auto-create one and register it — then block once to tell Claude to capture what's happened so far. A session-level state flag prevents this from re-firing after the first nudge.
+Checks 1 and 2 count **raw** assistant entries (every entry with list content, including `tool_use`-only ones) — NOT the prose-turn unit Check 3 uses. `n` prose turns can span dozens of raw entries, so Check 1's "8" reaches far less far than it sounds and 4 raw entries can sit inside one prose turn. The units are not interchangeable.
+
+**Check 1 — Plan note missing a Mermaid diagram (pure Python, no model call):** If a Plan note was written in the last 8 **raw assistant entries** without a ```` ```mermaid ```` block, block immediately. Every Plan note must include at minimum one workflow or sequence diagram before the session continues.
+
+**Check 2 — No session note safety net (pure Python, no model call):** If the session is genuinely underway (≥4 **raw assistant entries**, at least one file write) and no session note is registered for this session, auto-create one and register it — then block once to tell Claude to capture what's happened so far. A session-level state flag prevents this from re-firing after the first nudge.
 
 **Check 3 — Capture cadence (Sonnet):** Skipped entirely — no judge spawned — if a session note was written anywhere inside the same window the judge would be shown. Otherwise, asks the judge whether significant planning content occurred in recent turns that should have been captured but wasn't. "Significant" means design decisions, direction changes, initial feature framing, scope-defining Q&A, or findings that shifted the approach. Mechanical execution, debugging, status reports, and single factual lookups never trigger this.
 
@@ -227,7 +237,9 @@ The judge is deliberately **not** given the note's contents. That was tested bot
 
 **File:** `model-change-rebaseline.py` | **Model:** None (pure detection)
 
-Detects mid-session model switches by reading `message.model` from the transcript JSONL and comparing it against a per-session state file (`~/.claude/session-state/<session-id>-model.json`). When a switch is detected, emits a blocking instruction so the new model reviews the full conversation and reports what it would do differently — what the prior model under-weighted, hedged, or missed, and any recommendations it would approach differently.
+Detects mid-session model switches by reading `message.model` from the transcript JSONL and comparing it against a per-session state file (`~/.claude/session-state/<session-id>-model.json`).
+
+Despite "pure detection", **it writes**: on a transition it appends to the active session note and the audit log — and if no note is registered it **creates** one (`<stamp> - <repo> - Model Escalation Log - Session.md`) and registers it, exactly as the escalation auditor does. It logs on a transition or an error, not on every stop. When a switch is detected, emits a blocking instruction so the new model reviews the full conversation and reports what it would do differently — what the prior model under-weighted, hedged, or missed, and any recommendations it would approach differently.
 
 The rebaseline instruction names the exact prior → current model transition and asks for substance-level differences, not style. It's deliberately direct: "if you agree with everything the prior model did, say so plainly." Also appends to the active session note and the audit log on any transition.
 
@@ -267,7 +279,7 @@ Authorization check on every `Write`, `Edit`, and `NotebookEdit`. The problem it
 
 **Authorization check (everything else):** Haiku reads the user's most recent genuine user turn (the "anchor") plus recent context and decides whether the write is authorized. The anchor is always the most recent user turn, however far back it appears — this means a long autonomous "run it start to finish" session stays authorized even when recent context is wall-to-wall assistant turns. The moment the user replies, that reply becomes the new anchor.
 
-**Guardrail paths** (`settings.json`, `~/.claude/hooks/**`, any `CLAUDE.md`) use Sonnet instead of Haiku and fail closed on any judge failure (timeout, unavailability, unrecognized verdict → deny). For all other non-whitelisted paths, judgment failure fails open (allow + loud audit log) — a missed gate on a code file is git-reversible, and blanket fail-closed would block legitimate authorized writes every time Haiku is unavailable.
+**Guardrail paths** (`settings.json`, `settings.local.json`, `~/.claude/hooks/**`, any `CLAUDE.md`) use Sonnet instead of Haiku and fail closed on any judge failure (timeout, unavailability, unrecognized verdict → deny). For all other non-whitelisted paths, judgment failure fails open (allow + loud audit log) — a missed gate on a code file is git-reversible, and blanket fail-closed would block legitimate authorized writes every time Haiku is unavailable.
 
 Every decision (allow or deny), plus the judge's reasoning and model ID, is logged to the audit log.
 
@@ -279,7 +291,11 @@ Companion to the blind-compliance sentinel, covering the same guardrail surface 
 
 Detection is spelling-robust: catches `~`, `$HOME`, absolute, and relative spellings via substring matching on the command string. Write signals are conservatively defined — over-matching is safe (a false positive on "write" just runs the judge, which clears reads); under-matching is not. Pure reads of guardrail files (`cat`, `grep`, `head`, `diff`, etc.) always pass with no judge call.
 
-Fails closed on any judge failure — same logic as the guardrail path in the blind-compliance sentinel.
+Fails closed on any judge failure: timeout, missing prompt, unrecognized verdict → deny.
+
+This is **not** the same logic as the blind-compliance sentinel's guardrail path, despite the similar framing. On a **missing prompt file** the two invert: this sentinel denies; blind-compliance returns *allow* unconditionally, before it ever reaches its guardrail tiering — so a guardrail write sails through. They agree on timeout and bad-verdict, and diverge exactly there.
+
+**Evidence window:** this sentinel authorizes from the last 6 **prose turns**, non-anchored, where blind-compliance uses the durable anchored context. The asymmetry is deliberate: blind-compliance gates *every* write, where a last-N window starves long autonomous runs constantly; this one gates only rare, high-stakes guardrail Bash writes, where demanding a **recent** go-signal is the right posture. The narrow window is a feature — the source carries the same warning and the reasoning.
 
 ### Session-Note Append-Only Sentinel
 
@@ -313,7 +329,7 @@ The most recently written session note wins (overwrites prior value). Fail-open 
 
 **File:** `session-end-marker.py` | **Model:** None
 
-Appends a `*Paused HH:MM (reason).*` marker to every session note touched during the current session (as recorded in the transcript JSONL). When multiple notes were touched in the same session, each marker cross-links the sibling notes as Obsidian wikilinks.
+Appends a `*Paused YYYY-MM-DD HH:MM (`reason`).*` marker to every session note touched during the current session (as recorded in the transcript JSONL **and** still present on disk — a rejected or errored write is not marked). When multiple notes were touched in the same session, each marker cross-links the sibling notes as Obsidian wikilinks.
 
 Plan and Build notes are intentionally excluded — only Session notes get the pause marker. No-ops if `session_notes_dir` is not configured or if no session notes were touched. Supports `--dry-run` to preview what would be appended without writing.
 

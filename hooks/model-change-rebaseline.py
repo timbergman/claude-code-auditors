@@ -6,8 +6,13 @@ JSONL and diffing against a per-session state file. When a change is detected,
 outputs a rebaseline instruction so the new model reviews the full conversation
 and tells the user what it would do differently.
 
-Always logs to the audit log (consistent with all other auditors). Appends to
-the active session note when a rebaseline fires.
+Logs to the audit log on a model TRANSITION or an error — not on every stop.
+(The `changed=False`-without-error branch of append_to_vault_log is currently
+unreachable: the only caller that passes changed=False also passes an error, and
+the no-change paths return before logging. Kept for when a no-change record is
+wanted; do not read it as evidence that one is written today.) Appends to the
+active session note when a rebaseline fires — creating and registering one if
+none exists.
 
 STATE FILE: ~/.claude/session-state/<session-id>-model.json
 SESSION NOTE LOOKUP: ~/.claude/session-state/<session-id>.json (written by
