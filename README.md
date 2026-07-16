@@ -393,7 +393,15 @@ Keeps your source-controlled hook copies in sync with the live files in `~/.clau
 
 1. **Drift** — diffs each live/source pair declared in the manifest. Any pair that differs gets synced (`source ← live`), and a one-line entry is appended to `## Drift log` at the bottom of this file.
 2. **Coverage audit** — scans `~/.claude/settings.json` for wired hook commands that are absent from the manifest. Flags them in the log (and Slack DM if configured) so nothing goes untracked.
-3. **Docs staleness** — if `main_readme_path` is configured, flags any hook source file modified more recently than the README, as a reminder to keep documentation current.
+3. **Docs staleness** — if `main_readme_path` is configured, flags any hook source whose **content has changed** since the README was last *confirmed accurate* for it (or was never confirmed at all). Clearing a flag takes an explicit assertion, never an edit:
+
+   ```bash
+   # after actually reading the README against the code:
+   drift-detector.py --verify-docs iterm-stop-color.py _audit_common.py
+   drift-detector.py --verify-docs --all      # every hook source; names each in the log
+   ```
+
+   The record lives in `<source_root>/drift-detector/docs-verified.json` (git-tracked on purpose — "who verified what, against which bytes" belongs in history, not a cache) and is written **only** by `--verify-docs`; scans only read it. This replaced an mtime comparison that was wrong in both directions and silent about both: *any* edit to the README cleared *every* outstanding flag whether or not the doc had been updated for those files, and a cosmetic code edit landing after a doc edit raised a false flag curable only by touching the README — the same silencing motion, as routine hygiene. An mtime can't express "someone checked this"; a recorded hash can, and only by saying so.
 
 **Configuration** (in `~/.claude/hooks/audit-config.toml`):
 
@@ -401,6 +409,7 @@ Keeps your source-controlled hook copies in sync with the live files in `~/.clau
 source_root = "~/projects/claude-code-auditors"            # required: root for relative manifest source paths
 drift_manifest_path = "~/.claude/drift-manifest.json"      # default shown; override if needed
 main_readme_path = "~/projects/claude-code-auditors/README.md"  # optional: enables docs staleness check
+docs_verified_path = "~/projects/claude-code-auditors/drift-detector/docs-verified.json"  # default shown (needs source_root)
 slack_bot_token_path = "~/.config/slack-bot-token"         # optional: Slack DM on drift
 slack_recipient_id = "UXXXXXXXXXX"                         # optional: your Slack user ID
 ```

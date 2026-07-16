@@ -24,10 +24,13 @@ CONFIGURATION: reads ~/.claude/hooks/audit-config.toml for optional settings:
 
 Usage:
     drift-detector.py            # scan + sync + log + Slack DM on drift
-    drift-detector.py --check    # scan only; report drift, do not sync, no DM
+    drift-detector.py --check               # scan only; report drift, do not sync, no DM
+    drift-detector.py --verify-docs LABEL…  # record that the README is accurate for LABEL(s)
+    drift-detector.py --verify-docs --all   # …for every hook source (names them in the log)
 """
 import argparse
 import difflib
+import hashlib
 import json
 import os
 import shlex
@@ -65,6 +68,25 @@ def _cfg_path(key: str, default=None):
 MANIFEST_PATH = _cfg_path("drift_manifest_path", Path.home() / ".claude" / "drift-manifest.json")
 SOURCE_ROOT = _cfg_path("source_root")
 MAIN_README = _cfg_path("main_readme_path")
+
+# Per-file record of the content MAIN_README was last confirmed accurate against. Defaults
+# inside the source tree on purpose: "who verified what, and against which bytes" belongs in
+# the repo's history where it can be reviewed, not in a cache. Needs source_root (or an
+# explicit docs_verified_path); without either, docs provenance is simply off.
+DOCS_VERIFIED = _cfg_path(
+    "docs_verified_path",
+    (SOURCE_ROOT / "drift-detector" / "docs-verified.json") if SOURCE_ROOT else None,
+)
+DOCS_VERIFIED_COMMENT = (
+    "Per-hook-source record of the content the main README was last confirmed accurate "
+    "against. Keyed by manifest label; sha256 is of the SOURCE file at the moment of "
+    "verification. how='verified' means a human/agent actually read the doc against that "
+    "file; how='seeded' means the entry was carried over from the mtime-based check it "
+    "replaced and has never been explicitly checked — seeded entries do not raise a flag, "
+    "but they are reported as a count on every scan and convert to 'verified' the first "
+    "time the file changes and someone confirms the doc. Written ONLY by "
+    "`drift-detector.py --verify-docs`; never by a scan."
+)
 SLACK_BOT_TOKEN_PATH = _cfg_path("slack_bot_token_path")
 SLACK_DM_USER_ID = _CFG.get("slack_recipient_id", "")
 
@@ -192,29 +214,139 @@ def wired_hook_commands(settings_path: Path) -> list:
     return found
 
 
-def check_docs_staleness(pairs) -> list:
-    """Compare MAIN_README mtime against hook source files in the manifest.
-    Returns list of (label, source_path) pairs newer than MAIN_README.
-    Disabled if main_readme_path is not configured."""
-    if not MAIN_README or not MAIN_README.exists():
-        return []
+def file_sha256(path: Path):
+    """Content hash of a source file, or None if unreadable."""
     try:
-        doc_mtime = MAIN_README.stat().st_mtime
+        return hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:
-        return []
-    stale = []
+        return None
+
+
+def load_verified() -> dict:
+    """The docs-verified record: {label: {sha256, at, how}}. Missing/corrupt reads as
+    empty, which makes every hook source stale — fail loud, never silently 'current'."""
+    if not DOCS_VERIFIED:
+        return {}
+    try:
+        return json.loads(DOCS_VERIFIED.read_text()).get("entries", {})
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return {}
+
+
+def hook_source_pairs(pairs) -> list:
+    """[(label, source_path)] for every hook source/prompt the README is expected to cover."""
+    out = []
     for pair in pairs:
         src = pair.get("source", "")
-        if not src.startswith(HOOK_SOURCE_PREFIX):
+        if src.startswith(HOOK_SOURCE_PREFIX):
+            out.append((pair.get("label", src), resolve_source_path(src)))
+    return out
+
+
+def check_docs_staleness(pairs) -> list:
+    """Which hook sources have changed since the README was last CONFIRMED accurate for them.
+
+    Returns [(label, source_path, reason)]; reason is 'changed' or 'never verified'.
+    Detection only — never edits anything. Disabled if main_readme_path is not configured.
+
+    Compares each source's CONTENT HASH against the hash recorded in docs-verified.json,
+    which is written only by an explicit --verify-docs. This replaces an mtime comparison
+    (the README's mtime vs each source's) that was wrong in both directions and silent
+    about it:
+      - ANY edit to the README cleared EVERY outstanding flag, whether or not the doc had
+        been updated for those files — so a real flag could be erased by an unrelated edit
+        to a different section, and the gap only found later by hand.
+      - A cosmetic code edit landing after a doc edit raised a flag on an accurate doc,
+        whose only cure was to touch the README — i.e. the same silencing motion, now as
+        routine hygiene. A check you clear by reflex is not a check.
+    An mtime cannot express "someone checked this"; a recorded hash can, and it can only be
+    written by saying so."""
+    if not MAIN_README or not MAIN_README.exists():
+        return []
+    verified = load_verified()
+    stale = []
+    for label, source_path in hook_source_pairs(pairs):
+        current = file_sha256(source_path)
+        if current is None:
             continue
-        source_path = resolve_source_path(src)
-        try:
-            src_mtime = source_path.stat().st_mtime
-        except OSError:
-            continue
-        if src_mtime > doc_mtime:
-            stale.append((pair.get("label", src), source_path))
+        record = verified.get(label)
+        if record is None:
+            stale.append((label, source_path, "never verified"))
+        elif record.get("sha256") != current:
+            stale.append((label, source_path, "changed"))
     return stale
+
+
+def verify_docs(labels, all_labels: bool) -> int:
+    """Record that the README is accurate for the named hook sources, at their current
+    content. This is an ASSERTION, not a scan: run it only after actually reading the doc
+    against the code. Names every label it records, so a blanket --all is visible in the
+    log rather than a quiet reset."""
+    # Run BY HAND, so it reports to the terminal as well as the log — log() is file-only
+    # (right for the scheduled scan, useless for an interactive assertion).
+    def say(msg: str, err: bool = False) -> None:
+        log(msg)
+        print(msg, file=sys.stderr if err else sys.stdout)
+
+    if not DOCS_VERIFIED:
+        say("ERROR: docs provenance needs source_root (or docs_verified_path) configured "
+            "in audit-config.toml", err=True)
+        return 1
+    if not MANIFEST_PATH.exists():
+        say(f"ERROR: manifest not found at {MANIFEST_PATH}", err=True)
+        return 1
+    try:
+        pairs = json.loads(MANIFEST_PATH.read_text()).get("pairs", [])
+    except json.JSONDecodeError as e:
+        say(f"ERROR: failed to parse manifest: {e}", err=True)
+        return 1
+
+    known = dict(hook_source_pairs(pairs))
+    if all_labels:
+        targets = sorted(known)
+    else:
+        unknown = [l for l in labels if l not in known]
+        if unknown:
+            say(f"ERROR: not hook-source labels in the manifest: {', '.join(unknown)}", err=True)
+            say(f"  known labels: {', '.join(sorted(known))}", err=True)
+            return 1
+        targets = list(labels)
+    if not targets:
+        say("ERROR: nothing to verify — pass one or more labels, or --all", err=True)
+        return 1
+
+    try:
+        doc = json.loads(DOCS_VERIFIED.read_text())
+    except (OSError, json.JSONDecodeError):
+        doc = {}
+    doc.setdefault("_comment", DOCS_VERIFIED_COMMENT)
+    doc["doc"] = MAIN_README.name if MAIN_README else ""
+    entries = doc.setdefault("entries", {})
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    say(f"--- verify-docs; {len(targets)} label(s) — asserting the README is accurate for each ---")
+    recorded = 0
+    for label in targets:
+        current = file_sha256(known[label])
+        if current is None:
+            say(f"  SKIP {label} — unreadable", err=True)
+            continue
+        prev = entries.get(label, {})
+        entries[label] = {"sha256": current, "at": today, "how": "verified"}
+        recorded += 1
+        if prev.get("sha256") == current and prev.get("how") == "verified":
+            note = "re-confirmed, unchanged"
+        elif prev.get("how") == "seeded":
+            note = "was seeded, now verified"
+        elif not prev:
+            note = "first verification"
+        else:
+            note = "content changed since last verification"
+        say(f"  verified {label} ({note})")
+    DOCS_VERIFIED.parent.mkdir(parents=True, exist_ok=True)
+    DOCS_VERIFIED.write_text(json.dumps(doc, indent=2) + "\n")
+    say(f"--- verify-docs end; {recorded} recorded in {DOCS_VERIFIED} ---")
+    return 0
 
 
 def audit_coverage(pairs) -> list:
@@ -321,12 +453,20 @@ def scan(check_only: bool) -> int:
         log(f"UNTRACKED WIRED HOOK: {p} — wired in settings.json, not in manifest (needs onboarding)")
 
     stale_docs = check_docs_staleness(pairs)
-    for label, path in stale_docs:
-        log(f"DOCS STALE: README may need updating — {label} changed since it was last written")
+    for label, _path, reason in stale_docs:
+        log(f"DOCS STALE: README may need updating — {label} {reason} "
+            f"(clear with: drift-detector.py --verify-docs {label})")
+
+    # Seeded entries are not flagged (day-one noise), but are never silently counted as
+    # verified either — the count is the standing reminder that they are unexamined.
+    seeded = sorted(l for l, r in load_verified().items() if r.get("how") == "seeded")
+    if seeded:
+        log(f"DOCS UNVERIFIED (seeded, not flagged): {len(seeded)} — {', '.join(seeded)}")
 
     log(f"--- scan end; {drift_count} drifted pair(s) {'reported' if check_only else 'synced'}; "
         f"{len(untracked)} untracked wired hook(s); "
-        f"{len(stale_docs)} hook file(s) newer than README ---")
+        f"{len(stale_docs)} hook file(s) unverified against README; "
+        f"{len(seeded)} seeded ---")
 
     if check_only:
         if drift_count > 0:
@@ -335,8 +475,9 @@ def scan(check_only: bool) -> int:
             print(f"{len(untracked)} wired hook(s) untracked: "
                   f"{', '.join(p.name for p in untracked)} — onboard them (scripts/ + manifest + README)")
         if stale_docs:
-            print(f"README may be stale — {len(stale_docs)} hook file(s) changed since last update: "
-                  f"{', '.join(label for label, _ in stale_docs)}")
+            print(f"README unverified against {len(stale_docs)} hook file(s): "
+                  f"{', '.join(f'{l} ({r})' for l, _, r in stale_docs)} "
+                  f"— review the doc, then: drift-detector.py --verify-docs <label>…")
         return 0
 
     if drift_count > 0 or untracked or stale_docs:
@@ -348,8 +489,9 @@ def scan(check_only: bool) -> int:
             lines.append(f"🆕 *New hook — needs onboarding*: {', '.join(p.name for p in untracked)} "
                          f"— wired in settings.json but not under management.")
         if stale_docs:
-            stale_labels = ', '.join(label for label, _ in stale_docs)
-            lines.append(f"📝 *README may be stale*: {stale_labels} changed since it was last updated.")
+            stale_labels = ', '.join(f"{label} ({reason})" for label, _, reason in stale_docs)
+            lines.append(f"📝 *README unverified*: {stale_labels} — review the doc against "
+                         f"the code, then `drift-detector.py --verify-docs <label>…` to record it.")
         lines.append(f"_Log: {LOG_PATH.name}_")
         ok, detail = send_slack_dm("\n".join(lines))
         log(f"  slack DM: {'sent' if ok else 'NOT sent — ' + detail}")
@@ -360,8 +502,16 @@ def scan(check_only: bool) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Scan live ↔ source-controlled pairs and sync drift.")
     parser.add_argument("--check", action="store_true", help="dry-run: report drift without syncing (no DM)")
+    parser.add_argument("--verify-docs", nargs="*", metavar="LABEL",
+                        help="record that the README is accurate for these hook-source labels, "
+                             "at their current content. An assertion — run it only after actually "
+                             "reading the doc against the code. Scans never write this record.")
+    parser.add_argument("--all", action="store_true",
+                        help="with --verify-docs: every hook source (each one named in the log)")
     args = parser.parse_args()
     try:
+        if args.verify_docs is not None:
+            return verify_docs(args.verify_docs, args.all)
         return scan(check_only=args.check)
     except Exception as e:
         log(f"FATAL: unhandled exception: {e}")
