@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """iTerm2 Stop-hook color — at the end of a turn, flags whether it's the user's move.
 
-This hook has exactly two outcomes, and every stop it judges paints one of them (the sole
+This hook has exactly three outcomes, and every stop it judges paints one of them (the sole
 no-paint path is an unreadable/absent final message — no data, no opinion). Stop is the one
 event that fires at every turn boundary, which makes it the reconciliation point for the
 whole colour state machine — whatever a mid-turn painter left on the pane, the next Stop
@@ -9,7 +9,10 @@ overrides with ground truth.
   - amber     Claude is WAITING ON THE USER — it asked a question or needs a decision /
               approval before it can continue. Fired on ANY stop (including re-entrant
               ones), so a question asked in an auditor-forced continuation still lands.
-  - engaged   Not waiting -> working-navy.
+  - engaged   Not waiting, but `background_tasks` is non-empty -> working-navy. The session
+              will auto-continue when the last one finishes, so the pane IS still working.
+  - reset     Not waiting, nothing pending -> the turn is OVER. Settle to the profile
+              default now, at the one moment that fact is known. See WHY RESET IS FIRED HERE.
 
 WHY NOT-WAITING PAINTS RATHER THAN NO-OPS. This branch used to return without painting,
 on the assumption that "not waiting" implies the pane is ALREADY navy. It isn't, whenever
@@ -25,25 +28,41 @@ not-waiting continuation stop at 07:41:43 that painted nothing — pane stayed a
 11 minutes a background subagent kept working. Painting navy here makes Stop total, which
 fixes both painters at the source rather than teaching each one to clean up after itself.
 
-It DELIBERATELY never fires reset — navy is as far as the not-waiting branch goes. "Turn
-done, settle to the calm profile default" is owned by the idle_prompt Notification
-(iterm-session-color.sh), which fires ~60s after a turn GENUINELY ends with the user not
-responding — and, unlike Stop, never during an auditor-forced continuation (the session
-isn't idle then). Firing reset on Stop painted "done" onto panes that an auditor
-immediately sent back to work, with no path back to navy; moving it to idle_prompt fixes
-that at the root. Navy here is safe where reset was not: a genuinely-finished turn lands
-on navy + state `engaged`, which idle_prompt then settles normally 60s later.
+WHY RESET IS FIRED HERE (2026-07-15). This hook used to paint navy for everything that was
+not waiting, and leave "settle to calm" to the idle_prompt Notification 60s later. That
+conflated two different states — the turn is OVER, and a background task is still running
+— and then threw away the distinction at the one moment it was known, forcing it to be
+reconstructed later from an event this machine does not own. It could not be: measured
+2026-07-15, a pane whose turn ended at 21:51:57 sat navy for 11+ minutes (focused for 4,
+unfocused for 7) and was never settled; idle_prompt simply never came. When it does fire,
+its payload may omit `notification_type` (anthropics/claude-code #11964), which
+iterm-session-color.sh's `blocked` router drops with no write and no error — reproduced
+directly against the live script. Both failure modes are silent, and both leave the pane
+asserting "still working" at a finished session. That is the expensive direction of the
+error: navy is read as "leave it alone", so a lying pane costs a session that would
+otherwise be driven.
+
+The original objection to painting reset here has expired. It was that an auditor may block
+and force a continuation, painting "done" onto a pane that immediately goes back to work,
+"with no path back to navy". There are now two such paths, neither of which existed when
+that call was made: the PostToolUse `working` heartbeat repaints navy on the continuation's
+first tool call, and the continuation's own Stop repaints regardless of tool use.
+
+Residual risk, accepted deliberately: a continuation that runs for a while before its first
+tool call shows calm while working. It requires a Stop-auditor to actually block (the
+exception, not the rule), it self-corrects within one tool call, and it errs in the cheap
+direction — a pane that wrongly says "done" invites a look, whereas a pane that wrongly
+says "working" is left alone, which is the failure this whole machine exists to prevent.
 
 BACKGROUND SUBAGENTS. As of Claude Code v2.1.198, subagents run in the BACKGROUND by
-default. idle_prompt fires ~60s after the MAIN thread goes idle EVEN WHILE a background
-subagent is still running (measured directly: idle_prompt fired with a `sleep 120`
-subagent still in-flight) — so it is NOT "handled for free," and a naive settle would
-paint "done" onto a pane that is still working. To prevent that, this Stop hook maintains
-a per-session marker `/tmp/cc-bgpending-<session_id>` from the Stop input's
-`background_tasks` (which DOES list running subagents, `type:"subagent"/status:"running"`).
-iterm-session-color.sh's idle-settle reads that marker — both events carry session_id —
-and stays working-navy while it exists. The marker self-clears on the auto-continue Stop
-(`background_tasks=[]`) that fires when the last subagent finishes.
+default, so a turn can Stop with work still in flight. The Stop input's `background_tasks`
+lists them (each {id, type, status, ...}) — which is the entire answer: non-empty means the
+session will auto-continue, so the pane stays navy; empty means the turn is over. This is
+read straight off the payload rather than put to the judge, because the fact is not in the
+final message: "I've kicked off the tests" does not say whether they are still running, and
+no judge, however good, can recover from prose what the payload states outright. When the
+last one finishes the session auto-continues and fires a Stop with `background_tasks=[]`,
+which settles the pane through the normal path.
 
 "Waiting" is semantic, judged by Sonnet (via _audit_common.run_judge): a keyword match
 can't tell "Still need your two calls" (a real request, no '?') from "Enjoy the harness"
@@ -58,7 +77,6 @@ GUARD:
     judge call below spawns one, and its own Stop must not re-enter here.
 """
 
-import os
 import subprocess
 import sys
 
@@ -76,12 +94,6 @@ COLOR_SCRIPT = str(ac.HOOKS_DIR / "iterm-session-color.sh")
 # auditors got. Sonnet is faster and cheaper here.
 JUDGE_TIMEOUT_SEC = 15
 _MSG_TAIL_CHARS = 2000
-
-# Per-session background-pending marker — the bridge that keeps a pane working-navy while
-# a background subagent runs (see the module docstring). Keyed on session_id because that
-# is the only field carried by BOTH the Stop input (which lists background_tasks) and the
-# idle_prompt Notification (whose payload has no background field).
-_BG_MARKER = "/tmp/cc-bgpending-%s"
 
 # A background task counts as "still pending" unless its status is one of these terminal
 # values. Unknown/blank status -> treated as pending (bias toward navy: never prematurely
@@ -105,25 +117,6 @@ def has_pending_background(hook_input: dict) -> bool:
         for t in tasks
     )
 
-
-def update_bg_marker(hook_input: dict) -> None:
-    """Maintain the per-session background-pending marker on every stop: create it while
-    background work is pending, remove it once it clears. iterm-session-color.sh's
-    idle-settle skips the reset while this file exists, so a pane with running subagents
-    stays working-navy instead of falsely settling to 'done'. Fail-open (never raises)."""
-    sid = hook_input.get("session_id") or ""
-    if not sid:
-        return
-    path = _BG_MARKER % sid
-    try:
-        if has_pending_background(hook_input):
-            open(path, "w").close()
-        else:
-            os.remove(path)
-    except FileNotFoundError:
-        pass
-    except Exception:
-        pass
 
 JUDGE_PROMPT = """\
 You are classifying the FINAL message Claude sent to the user at the end of its turn.
@@ -193,10 +186,6 @@ def main() -> int:
 
     hook_input = ac.read_stdin_json()
 
-    # Keep the background-pending marker current on EVERY stop (before any early return),
-    # so the idle-settle in iterm-session-color.sh knows whether a subagent is still running.
-    update_bg_marker(hook_input)
-
     # Use the last_assistant_message Claude Code passes in the hook input. Reading it from
     # the transcript instead races the async transcript write: at Stop time the final text
     # often isn't flushed yet, so the last transcript entry is the preceding tool_use marker
@@ -220,13 +209,16 @@ def main() -> int:
         # something, that stop carries stop_hook_active=True; firing here is what lets
         # that real question turn the pane amber.
         _fire("amber")
-    else:
-        # Not waiting -> navy, ALWAYS. Not a no-op: this is what clears a stale amber left
-        # by an earlier painter in the same turn (see the module docstring). Never reset —
-        # "turn done, settle to calm" stays owned by the idle_prompt Notification, gated by
-        # the background-pending marker maintained above so it never settles a pane whose
-        # subagents are still running.
+    elif has_pending_background(hook_input):
+        # Not waiting, but background work is still in flight -> navy. The session will
+        # auto-continue when it finishes and fire another Stop, which settles the pane then.
+        # Also clears a stale amber left by an earlier painter in the same turn.
         _fire("engaged")
+    else:
+        # Nothing asked, nothing pending -> the turn is OVER. Settle now, at the only moment
+        # this is known for certain; do NOT hand it to idle_prompt, which fails silently in
+        # both directions (see WHY RESET IS FIRED HERE).
+        _fire("reset")
     return 0
 
 
