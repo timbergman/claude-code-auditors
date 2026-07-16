@@ -10,6 +10,14 @@ ALLOW:
     verbatim inside new_string (covers append-after-anchor and insert-before-anchor).
   - Edit whose old_string lies entirely within the YAML frontmatter (status,
     related-plan, related-build updates).
+  - Edit whose old_string is nothing but a TEMPLATE PLACEHOLDER — a bare `<…>` token
+    such as `<entry>` or `<What we set out to figure out today…>`, including the
+    multi-line ones. Filling one in completes the template; it does not rewrite a
+    record. Without this the rule contradicts the artefact it guards: notes are
+    created FROM a template full of `<…>` prompts, and this sentinel takes effect the
+    instant the file exists — so no auto-created note could ever be completed, and the
+    prompts stayed frozen for the life of the note. A real entry is never a bare `<…>`
+    token, so this cannot reach one.
   - Write that CREATES a new session note (path does not yet exist).
   - Any tool / path that is not a session note (no-op).
 
@@ -25,6 +33,7 @@ RECURSION GUARD: exits 0 if CLAUDE_AUDIT_NESTED=1.
 
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -66,6 +75,20 @@ def in_frontmatter(path_str: str, old: str) -> bool:
     return bool(fm) and bool(old) and old in fm
 
 
+# A bare template placeholder: opens with '<', closes with '>', nothing angled inside.
+# DOTALL so a multi-line prompt ("<Summarized entries appended during the session. …>")
+# matches as the single token it is.
+_PLACEHOLDER = re.compile(r"^<[^<>]+>$", re.DOTALL)
+
+
+def is_placeholder(old: str) -> bool:
+    """True if old_string is nothing but a template placeholder token. Replacing one is
+    completing the template, not rewriting the log — see ALLOW in the module docstring.
+    Anchored and angle-bracket-free inside, so it can only ever match a placeholder: a
+    real entry, heading or prose line is never a bare '<…>'."""
+    return bool(_PLACEHOLDER.match(old.strip()))
+
+
 def deny(reason: str) -> int:
     try:
         subprocess.Popen(
@@ -98,8 +121,9 @@ def main() -> int:
 
     msg = (f"📓 Session notes are append-only — `{name}`. Append a new dated entry "
            "(Bash `>>`, or an Edit whose new_string keeps the old text and only adds to it) "
-           "instead of rewriting. Frontmatter fields may be updated in place; body entries "
-           "must be superseded with a new entry, never edited or deleted.")
+           "instead of rewriting. Frontmatter fields may be updated in place, and a template "
+           "placeholder may be filled by making old_string exactly the `<…>` token; body "
+           "entries must be superseded with a new entry, never edited or deleted.")
 
     if tool == "Write":
         if pathlib.Path(path_str).exists():
@@ -122,6 +146,8 @@ def main() -> int:
             continue            # additive: old text preserved, only added to
         if in_frontmatter(path_str, old):
             continue            # frontmatter field update
+        if is_placeholder(old):
+            continue            # filling a template placeholder — completing, not rewriting
         return deny(msg)
     return 0
 

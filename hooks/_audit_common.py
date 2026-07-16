@@ -592,8 +592,16 @@ def create_session_note(repo: str, name: str) -> str:
         SESSION_NOTES_DIR.mkdir(parents=True, exist_ok=True)
         if SESSION_NOTE_TEMPLATE and SESSION_NOTE_TEMPLATE.exists():
             template = SESSION_NOTE_TEMPLATE.read_text()
-            content = (template
-                       .replace("<feature name>", name)
+            # Case-INSENSITIVE on purpose. A template will happily write the placeholder
+            # more than one way — '<feature name>' in the frontmatter, '<Feature Name>' in
+            # a heading or a wikilink — and a literal lowercase replace matches only the
+            # first. That fails in the worst way available: the frontmatter fills, so the
+            # note LOOKS correctly substituted while every heading keeps a raw
+            # '<Feature Name>' and any '[[… - <Feature Name> - Plan]]' link dangles.
+            # Substituted via a lambda so a name containing a backslash cannot be read as
+            # a regex escape.
+            content = re.sub(r"<feature name>", lambda _m: name, template, flags=re.IGNORECASE)
+            content = (content
                        .replace("YYYY-MM-DD", now.date().isoformat())
                        .replace("YYYY.MM.DD", now.strftime("%Y.%m.%d")))
         else:

@@ -35,6 +35,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 import urllib.request
 from datetime import datetime
@@ -212,6 +213,54 @@ def wired_hook_commands(settings_path: Path) -> list:
                     seen.add(p)
                     found.append(p)
     return found
+
+
+def source_uncommitted(source: Path):
+    """True if the source file has uncommitted changes or is untracked. None if git cannot
+    answer (not a repo, git missing, path gone) — the caller treats that as unsafe."""
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(source.parent), "status", "--porcelain", "--", str(source)],
+            capture_output=True, text=True, timeout=10,
+        )
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    return bool(r.stdout.strip())
+
+
+def refuse_sync(source: Path, live: Path) -> str:
+    """Reason to REFUSE a source ← live sync, or '' to proceed.
+
+    "Live is truth" is sound only when live is the side that CHANGED. Nothing tested that,
+    so an edit made in the repo and not yet deployed was overwritten by the older live copy
+    — silently, then reported as a successful sync and DM'd as if it had helped. The one
+    guard that existed (live_bytes is None) protected the case where live had VANISHED, not
+    the far more ordinary case where live was merely stale.
+
+    Two guards, ordered by how much the mistake costs:
+      1. Uncommitted source — overwriting it destroys work git cannot give back. Hard
+         guard: if git cannot answer, refuse anyway.
+      2. Source newer than live — committed, so recoverable, but still a silent revert of
+         real work reported as a sync. mtime is a weak signal for provenance (see
+         check_docs_staleness), but between two copies of the SAME file it is precisely the
+         question being asked — which one was written last — and every way it can fail here
+         lands on 'refuse', which is the safe side.
+    A source that does not exist yet is pure creation and destroys nothing: allowed."""
+    if not source.exists():
+        return ""
+    dirty = source_uncommitted(source)
+    if dirty is None:
+        return "cannot determine the source's git state"
+    if dirty:
+        return "source has uncommitted changes"
+    try:
+        if source.stat().st_mtime > live.stat().st_mtime:
+            return "source is newer than live — an undeployed source edit, not drift"
+    except OSError:
+        return "cannot stat source/live"
+    return ""
 
 
 def file_sha256(path: Path):
@@ -404,6 +453,8 @@ def scan(check_only: bool) -> int:
     log(f"--- scan start ({'check-only' if check_only else 'sync'}); {len(pairs)} pairs ---")
     drift_count = 0
     drifted_labels = []
+    synced_labels = []          # actually copied — NOT the same as drifted (see refuse_sync)
+    conflicts = []              # (label, why) — drifted, but syncing would destroy source work
     for pair in pairs:
         label = pair.get("label", pair.get("live", "<unlabeled>"))
         live = expand(pair["live"])
@@ -433,13 +484,24 @@ def scan(check_only: bool) -> int:
         if check_only:
             continue
 
+        if live_bytes is None:
+            log(f"  WARNING: live file is gone; source NOT modified (manual review needed)")
+            continue
+
+        # Sync only when live is the side that changed — otherwise this reverts undeployed
+        # source work and calls it a success. See refuse_sync().
+        why = refuse_sync(source, live)
+        if why:
+            conflicts.append((label, why))
+            log(f"  CONFLICT: {why}; source NOT modified — resolve by hand "
+                f"(deploy source → live, or discard the source edit)")
+            continue
+
         try:
             source.parent.mkdir(parents=True, exist_ok=True)
-            if live_bytes is None:
-                log(f"  WARNING: live file is gone; source NOT modified (manual review needed)")
-                continue
             shutil.copy2(str(live), str(source))
             log(f"  synced source ← live")
+            synced_labels.append(label)
         except OSError as e:
             log(f"  ERROR syncing {label}: {e}")
             continue
@@ -463,7 +525,11 @@ def scan(check_only: bool) -> int:
     if seeded:
         log(f"DOCS UNVERIFIED (seeded, not flagged): {len(seeded)} — {', '.join(seeded)}")
 
-    log(f"--- scan end; {drift_count} drifted pair(s) {'reported' if check_only else 'synced'}; "
+    for label, why in conflicts:
+        log(f"CONFLICT: {label} — {why}")
+
+    log(f"--- scan end; {drift_count} drifted pair(s) "
+        f"{'reported' if check_only else f'({len(synced_labels)} synced, {len(conflicts)} conflicted)'}; "
         f"{len(untracked)} untracked wired hook(s); "
         f"{len(stale_docs)} hook file(s) unverified against README; "
         f"{len(seeded)} seeded ---")
@@ -480,11 +546,15 @@ def scan(check_only: bool) -> int:
                   f"— review the doc, then: drift-detector.py --verify-docs <label>…")
         return 0
 
-    if drift_count > 0 or untracked or stale_docs:
+    if synced_labels or conflicts or untracked or stale_docs:
         lines = []
-        if drift_count > 0:
-            lines.append(f"🔄 *Drift detector*: {drift_count} pair(s) drifted & synced "
-                         f"[{', '.join(drifted_labels)}]")
+        if synced_labels:
+            lines.append(f"🔄 *Drift detector*: {len(synced_labels)} pair(s) drifted & synced "
+                         f"[{', '.join(synced_labels)}]")
+        if conflicts:
+            lines.append("⛔ *Drift NOT synced — source would be clobbered*: "
+                         + "; ".join(f"{l} ({w})" for l, w in conflicts)
+                         + " — deploy source → live, or discard the source edit.")
         if untracked:
             lines.append(f"🆕 *New hook — needs onboarding*: {', '.join(p.name for p in untracked)} "
                          f"— wired in settings.json but not under management.")

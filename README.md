@@ -387,11 +387,20 @@ But `Stop` reconciles **at** a turn boundary, which still leaves a stale amber s
 
 Keeps your source-controlled hook copies in sync with the live files in `~/.claude/hooks/`. Without it, an in-place edit to a hook gets lost the next time you set up a new machine or restore from the repo.
 
-**Direction is `live → source` only.** The live file is always treated as truth; the source copy is the recovery snapshot. Syncing in the reverse direction (hydrating a new machine from source) is a future `--hydrate` mode.
+**Direction is `live → source` only.** The live file is treated as truth; the source copy is the recovery snapshot. Syncing in the reverse direction (hydrating a new machine from source) is a future `--hydrate` mode.
+
+**But "live is truth" only holds when live is the side that *changed*** — and until 2026-07-16 nothing tested that, so an edit made in the repo and not yet deployed was overwritten by the older live copy, silently, then logged as a successful sync and DM'd as if it had helped. (The single guard that existed covered live having *vanished*, not live merely being *stale*.) Two guards now run before any copy:
+
+| Guard | Refuses when | Why |
+|---|---|---|
+| Uncommitted source | `git status --porcelain` on the source file is non-empty | Overwriting destroys work git cannot give back. Hard guard: if git can't answer at all, it refuses anyway. |
+| Source ahead of live | source `mtime` > live `mtime` | Committed, so recoverable — but still a silent revert of real work, reported as a sync. |
+
+A source file that doesn't exist yet is pure creation and destroys nothing, so it syncs normally. Refusals are `CONFLICT`s: nothing is written, the pair is logged, and the DM carries a `⛔` line. `drifted` and `synced` are counted separately, so the DM can no longer claim to have synced a pair it refused. The fix is a human one — deploy `source → live`, or discard the source edit.
 
 **Three checks on every run:**
 
-1. **Drift** — diffs each live/source pair declared in the manifest. Any pair that differs gets synced (`source ← live`), and a one-line entry is appended to `## Drift log` at the bottom of this file.
+1. **Drift** — diffs each live/source pair declared in the manifest. Any pair that differs gets synced (`source ← live`) **once the sync guard above allows it**, and a one-line entry is appended to `## Drift log` at the bottom of this file. A guard refusal writes nothing and is reported as a `CONFLICT`.
 2. **Coverage audit** — scans `~/.claude/settings.json` for wired hook commands that are absent from the manifest. Flags them in the log (and Slack DM if configured) so nothing goes untracked.
 3. **Docs staleness** — if `main_readme_path` is configured, flags any hook source whose **content has changed** since the README was last *confirmed accurate* for it (or was never confirmed at all). Clearing a flag takes an explicit assertion, never an edit:
 
