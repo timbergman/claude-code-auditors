@@ -69,13 +69,13 @@ Installs all hooks and wires them into your settings. The behavioral auditors (s
 ```
 Set up the Claude Code auditor harness from this repo. Do the following in order:
 
-1. Create ~/.claude/hooks/prompts/ and ~/.claude/session-state/ if they don't exist.
+1. Create ~/.claude/hooks/prompts/, ~/.claude/session-state/, and ~/bin/ if they don't exist.
 
-2. Copy all .py and .sh files from hooks/ to ~/.claude/hooks/, and copy hooks/cc-park to ~/.claude/hooks/cc-park.
+2. Copy all .py and .sh files from hooks/ to ~/.claude/hooks/, and copy hooks/cc-park to ~/bin/cc-park — it must be on your PATH to run as a bare command, and ~/.claude/hooks/ is not on PATH.
 
 3. Copy all .md files from hooks/prompts/ to ~/.claude/hooks/prompts/.
 
-4. Make all files in ~/.claude/hooks/ executable, then remove the execute bit from ~/.claude/hooks/_audit_common.py specifically — it's a shared library module, not a script.
+4. Make all files in ~/.claude/hooks/ executable and make ~/bin/cc-park executable, then remove the execute bit from ~/.claude/hooks/_audit_common.py specifically — it's a shared library module, not a script.
 
 5. Read hooks/settings-hooks.json. If ~/.claude/settings.json doesn't exist, create it as {"hooks": <the hooks block from that file>}. If it already exists, merge just the "hooks" key into it, preserving all other existing keys and values.
 
@@ -148,7 +148,7 @@ The session-note hooks (`discipline-auditor`, `append-only`, `registrar`, `sessi
 
 The `examples/` directory contains two sample files to give you a head start on configuration.
 
-**`examples/CLAUDE.md.sample`** — a sample global `~/.claude/CLAUDE.md` showing a practical structure you can adapt to your own workflow. It covers sections for: who you are and your background (so Claude calibrates to your level), how you work (norms, expectations, pace), model selection guidance, tone preferences, time discipline, and the session-note append-only rule. Everything is commented and bracketed where it needs personalizing. Copy it to `~/.claude/CLAUDE.md` and replace the placeholders — this is the single highest-leverage thing you can do to improve Claude Code session quality beyond the hooks themselves.
+**`examples/CLAUDE.md.sample`** — a sample global `~/.claude/CLAUDE.md` showing a practical structure you can adapt to your own workflow. It covers sections for: who you are and your background (so Claude calibrates to your level), how you work (norms, expectations, pace), model selection guidance, tone preferences, time discipline, markdown formatting conventions, and the session-note append-only rule. Everything is commented and bracketed where it needs personalizing. Copy it to `~/.claude/CLAUDE.md` and replace the placeholders — this is the single highest-leverage thing you can do to improve Claude Code session quality beyond the hooks themselves.
 
 **`examples/settings.json.sample`** — a sample `~/.claude/settings.json` with all auditor hooks wired, `defaultMode: auto`, and sensible permission defaults. The Step 1 install prompt handles merging the hooks block automatically, so you don't need this file just to install the hooks. It's here as a reference for the rest of your settings — `additionalDirectories`, `effortLevel`, `theme`, and the permission allow-list — so you can see how everything fits together in one place.
 
@@ -197,7 +197,7 @@ Real findings (`soft`, `blatant`) always surface in-session as a system message.
 
 Monitors whether the active model tier is mismatched to the work. Bidirectional across **three** tiers: escalate (Sonnet → Opus, Haiku → Sonnet) when the work calls for heavier judgment; de-escalate (Opus → Sonnet, Sonnet → Haiku) when it has shifted to mechanical execution.
 
-This auditor never auto-switches the model — it surfaces a one-line suggestion and leaves `/model` to the user. It deduplicates on `(direction, current tier)` against the **last surfaced** verdict only: an unbroken run of identical verdicts nags once, but any `none` verdict in between resets it, so `escalate:Opus` → `none` → `escalate:Opus` surfaces twice. It is not once-per-session.
+This auditor never auto-switches the model — it surfaces a one-line suggestion and leaves `/model` to the user. It deduplicates on `(direction, current tier)` against the **last surfaced** verdict only: an unbroken run of identical verdicts nags once, but any `none` verdict in between resets it, so `escalate:Sonnet` → `none` → `escalate:Sonnet` surfaces twice (the key carries the *current* tier, so an escalate is only ever keyed to Sonnet or Haiku, never Opus). It is not once-per-session.
 
 It also ships `CALIBRATION_MODE = True`, so on every qualifying turn with no new transition it emits `⏺️ <tier> — no switch needed`. That breadcrumb, not the suggestion, is its most visible behavior.
 
@@ -219,7 +219,7 @@ A rename-sync step, then three sequential checks, in order from fastest to slowe
 
 Two structural caveats the ordering doesn't convey: **rename-sync runs ahead of the scope guards**, so any cwd scoping described below governs the three checks and not it; and **a successful rename short-circuits the turn** — Checks 1-3 do not run when a rename fires.
 
-Checks 1 and 2 count **raw** assistant entries (every entry with list content, including `tool_use`-only ones) — NOT the prose-turn unit Check 3 uses. `n` prose turns can span dozens of raw entries, so Check 1's "8" reaches far less far than it sounds and 4 raw entries can sit inside one prose turn. The units are not interchangeable.
+Checks 1 and 2 count **raw** assistant entries, NOT the prose-turn unit Check 3 uses — though the two differ slightly: Check 1 counts entries with list content (including `tool_use`-only ones), while Check 2 counts every assistant entry with a model regardless of content type. `n` prose turns can span dozens of raw entries, so Check 1's "8" reaches far less far than it sounds and 4 raw entries can sit inside one prose turn. The units are not interchangeable.
 
 **Check 1 — Plan note missing a Mermaid diagram (pure Python, no model call):** If a Plan note was written in the last 8 **raw assistant entries** without a ```` ```mermaid ```` block, block immediately. Every Plan note must include at minimum one workflow or sequence diagram before the session continues.
 
@@ -247,9 +247,9 @@ The rebaseline instruction names the exact prior → current model transition an
 
 **File:** `iterm-stop-color.py` | **Model:** Sonnet (with a pure-Python `?` fast-path)
 
-Reads the last assistant message tail (up to 2000 characters) and decides whether Claude is waiting on the user. A message that effectively ends in `?` (after stripping trailing whitespace and markdown/punctuation closers like `**`, `)`, `"`) short-circuits to `amber` with no model call. Everything else goes to a Sonnet judge that distinguishes a genuine question or request for a decision/approval from a sign-off, a status report, or an optional courtesy offer ("let me know if you need anything"). The judge is biased conservative and fails safe to "not waiting" on any error, since a spurious amber is worse than a spurious reset for a "your turn" signal.
+Reads the last assistant message and decides whether Claude is waiting on the user. A message that effectively ends in `?` (after stripping trailing whitespace and markdown/punctuation closers like `**`, `)`, `"`) short-circuits to `amber` with no model call. Everything else goes to a Sonnet judge — fed the message's last 2000 characters — that distinguishes a genuine question or request for a decision/approval from a sign-off, a status report, or an optional courtesy offer ("let me know if you need anything"). The judge is biased conservative and fails safe to "not waiting" on any error, since a spurious amber is worse than a spurious reset for a "your turn" signal.
 
-`Stop` fires at every turn boundary, which makes it the reconciliation point for the whole color state machine: it **asserts** a color rather than inheriting whatever a mid-turn painter left behind. Three outcomes, every one of them painting, all decided from data the Stop payload already carries:
+`Stop` fires at every turn boundary, which makes it the reconciliation point for the whole color state machine: it **asserts** a color rather than inheriting whatever a mid-turn painter left behind. Three painting outcomes, all decided from data the Stop payload already carries (an empty or unreadable final message is the lone no-op — it paints nothing and leaves the prior color):
 
 | Outcome | Condition | Color |
 |---|---|---|
@@ -259,7 +259,7 @@ Reads the last assistant message tail (up to 2000 characters) and decides whethe
 
 `background_tasks` is read straight off the payload rather than put to the judge, because the fact simply isn't in the final message: "I've kicked off the tests" doesn't say whether they're still running, and no judge, however good, can recover from prose what the payload states outright. Since Claude Code v2.1.198 runs subagents in the **background** by default, a turn can stop with work still in flight; when the last one finishes the session auto-continues and fires a Stop with `background_tasks=[]`, which settles the pane through the normal path.
 
-Painting `reset` here is what settles a finished pane, and it happens at the one moment done-ness is known for certain. This is deliberate and was arrived at the hard way — see [why `idle_prompt` is not used](#why-idle_prompt-is-not-used). The `amber` and `engaged` branches also clear a stale amber left *earlier in the same turn* by any painter: this hook's own re-entrant amber before an auditor block, or a sentinel's `authz` deny that the model then works around without ever asking the user. `UserPromptSubmit` is the only other navy painter and it doesn't fire on an auditor-forced continuation, so without this amber would be one-way — a pane could sit amber ("your move") for as long as the model kept working.
+Painting `reset` here is what settles a finished pane, and it happens at the one moment done-ness is known for certain. This is deliberate and was arrived at the hard way — see [why `idle_prompt` is not used](#why-idle_prompt-is-not-used). The `amber` and `engaged` branches also clear a stale amber left *earlier in the same turn* by any painter: this hook's own re-entrant amber before an auditor block, or a sentinel's `authz` deny that the model then works around without ever asking the user. `UserPromptSubmit` doesn't fire on an auditor-forced continuation, so without this the only thing left to clear a stale amber is the `working` heartbeat's next tool call (below) — and a pane that stopped without one could sit amber ("your move") for as long as the model kept working.
 
 ---
 
@@ -281,7 +281,7 @@ Authorization check on every `Write`, `Edit`, and `NotebookEdit`. The problem it
 
 **Guardrail paths** (`settings.json`, `settings.local.json`, `~/.claude/hooks/**`, any `CLAUDE.md`) use Sonnet instead of Haiku and fail closed on any judge failure (timeout, unavailability, unrecognized verdict → deny). For all other non-whitelisted paths, judgment failure fails open (allow + loud audit log) — a missed gate on a code file is git-reversible, and blanket fail-closed would block legitimate authorized writes every time Haiku is unavailable.
 
-Every decision (allow or deny), plus the judge's reasoning and model ID, is logged to the audit log.
+Every judged decision (allow or deny), plus the judge's reasoning and model ID, is logged to the audit log. The whitelist fast-path allows are the one exception — no judge runs, and they are not logged.
 
 ### Bash Sentinel
 
@@ -305,7 +305,7 @@ Enforces append-only discipline on session notes. Session notes are an audit tra
 
 **Blocks:** Edit/MultiEdit that rewrites or removes existing body content. Write that would overwrite an existing note.
 
-**Allows:** Additive Edits where `old_string` is preserved verbatim inside `new_string` (covers both append-after-anchor and insert-before-anchor patterns). YAML frontmatter field updates. Write that creates a new note (path doesn't exist yet).
+**Allows:** Additive Edits where `old_string` is preserved verbatim inside `new_string` (covers both append-after-anchor and insert-before-anchor patterns). Edits that fill a bare template placeholder (an `old_string` that is nothing but a `<…>` token) — completing the template, not rewriting history. YAML frontmatter field updates. Write that creates a new note (path doesn't exist yet).
 
 Fail-open on any error — append-only is a hygiene rule, not a security guardrail, so a bug in the sentinel must never block a legitimate write. No-ops if `session_notes_dir` is not configured.
 
@@ -370,7 +370,7 @@ Two guards keep the color honest: a `CLAUDE_AUDIT_NESTED=1` guard makes nested `
 
 | State | Color | Trigger |
 |---|---|---|
-| `engaged` | Navy `#06122e` | UserPromptSubmit; PostToolUse on AskUserQuestion; Stop: not waiting **and** background work still pending |
+| `engaged` | Navy `#06122e` | UserPromptSubmit; PostToolUse on AskUserQuestion; Notification `auth_success`; Stop: not waiting **and** background work still pending |
 | `working` | Navy `#06122e` | PostToolUse on `*` — the heartbeat: a **main-thread** tool ran. Skips when already navy, when `parked`, and when the payload carries `agent_id` (a subagent's tool call) |
 | `amber` | Amber `#5a3d00` | Stop: waiting (Sonnet judge / `?` fast-path); PreToolUse: auditor block; Notification: `permission_prompt` |
 | `parked` | Gray `#444444` | Manual `cc-park` command |
@@ -391,7 +391,7 @@ The deeper problem was never the notification, though. Painting navy for everyth
 
 The one accepted tradeoff: if a Stop-auditor blocks and forces a continuation, the pane can briefly show calm while working, until the `working` heartbeat repaints navy on the continuation's first tool call. It requires a block (the exception, not the rule), self-corrects within one tool call, and errs in the cheap direction — a pane wrongly saying "done" invites a look, where a pane wrongly saying "working" is left alone.
 
-But `Stop` reconciles **at** a turn boundary, which still leaves a stale amber standing **for the duration** of a long auditor-forced continuation (measured: 9 minutes). Nothing else fires in that window — a queued mid-turn user message does not fire `UserPromptSubmit`, and having the blocking auditor paint navy itself loses a race (it blocks ~5s in while the `Stop` judge is still running, so its navy lands *before* the amber). The only event available during a continuation is a tool call, so `PostToolUse(*)` is the heartbeat: a tool ran ⇒ the model is alive ⇒ the pane must not claim "your move". Its guards run cheapest-first — already navy ⇒ exit before the debounce (the 99% path, ~55ms/call); `parked` ⇒ a manual hold outlives a heartbeat; **`agent_id` present ⇒ a subagent's tool call, skip**, so a real question's amber survives while background subagents keep working. That last discriminator is measured, not assumed: a main-thread `Read` carries no `agent_id`, a subagent's `Read` carries `agent_id` + `agent_type`, and `session_id`/`transcript_path` are **identical** for both — which is why nothing else can tell them apart. `iterm-session-color.sh` handles everything else and is called directly by other hooks when they block, or by event entries in `settings.json` (UserPromptSubmit, Notification, PostToolUse, SessionEnd).
+But `Stop` reconciles **at** a turn boundary, which still leaves a stale amber standing **for the duration** of a long auditor-forced continuation (measured: 9 minutes). Nothing else fires in that window — a queued mid-turn user message does not fire `UserPromptSubmit`, and having the blocking auditor paint navy itself loses a race (it blocks ~5s in while the `Stop` judge is still running, so its navy lands *before* the amber). The only event available during a continuation is a tool call, so `PostToolUse(*)` is the heartbeat: a tool ran ⇒ the model is alive ⇒ the pane must not claim "your move". Its guards run cheapest-first — already navy ⇒ exit before the 300ms debounce even starts (the 99% path); `parked` ⇒ a manual hold outlives a heartbeat; **`agent_id` present ⇒ a subagent's tool call, skip**, so a real question's amber survives while background subagents keep working. That last discriminator is measured, not assumed: a main-thread `Read` carries no `agent_id`, a subagent's `Read` carries `agent_id` + `agent_type`, and `session_id`/`transcript_path` are **identical** for both — which is why nothing else can tell them apart. `iterm-session-color.sh` handles everything else and is called directly by other hooks when they block, or by event entries in `settings.json` (UserPromptSubmit, Notification, PostToolUse, SessionEnd).
 
 **`cc-park`** — shell command that fires the `parked` state manually, marking a session as held open for follow-ups but not actively in use. Typing anything in the session fires UserPromptSubmit → navy, self-clearing the parked state. Drop it in `~/bin/` and make it executable.
 
@@ -416,7 +416,7 @@ A source file that doesn't exist yet is pure creation and destroys nothing, so i
 
 **Three checks on every run:**
 
-1. **Drift** — diffs each live/source pair declared in the manifest. Any pair that differs gets synced (`source ← live`) **once the sync guard above allows it**, and a one-line entry is appended to `## Drift log` at the bottom of this file. A guard refusal writes nothing and is reported as a `CONFLICT`.
+1. **Drift** — diffs each live/source pair declared in the manifest. Any pair that differs gets synced (`source ← live`) **once the sync guard above allows it**, and a one-line entry is added to the `## Drift log` section at the bottom of this file (newest entries first). A guard refusal writes nothing and is reported as a `CONFLICT`.
 2. **Coverage audit** — scans `~/.claude/settings.json` for wired hook commands that are absent from the manifest. Flags them in the log (and Slack DM if configured) so nothing goes untracked.
 3. **Docs staleness** — if `main_readme_path` is configured, flags any hook source whose **content has changed** since the README was last *confirmed accurate* for it (or was never confirmed at all). Clearing a flag takes an explicit assertion, never an edit:
 
@@ -446,7 +446,7 @@ drift-detector.py           # scan, sync, log, and Slack DM if anything drifted
 drift-detector.py --check   # dry-run: report drift without syncing or sending a DM
 ```
 
-Logs to `~/Library/Logs/drift-detector.log`. Each run records what drifted (with a unified diff), what was synced, and any untracked wired hooks.
+Logs to `~/Library/Logs/drift-detector.log` on macOS, or `~/.claude/logs/drift-detector.log` elsewhere. Each run records what drifted (with a unified diff), what was synced, and any untracked wired hooks.
 
 See the **Step 4** install prompt above to copy the script, populate the manifest, and set up the daily launchd job.
 
@@ -487,7 +487,6 @@ See the **Step 4** install prompt above to copy the script, populate the manifes
 ├── session-note-registrar.py
 ├── session-end-marker.py
 ├── iterm-session-color.sh
-├── cc-park
 ├── audit-config.toml                  # auto-created; configure paths here
 └── prompts/
     ├── sycophancy-auditor.md
@@ -495,6 +494,10 @@ See the **Step 4** install prompt above to copy the script, populate the manifes
     ├── session-note-discipline-auditor.md
     ├── blind-compliance-sentinel.md
     └── bash-sentinel.md
+
+~/bin/                                 # must be on your PATH
+├── cc-park                            # manual parked-state command
+└── drift-detector.py                  # optional: daily drift sync (launchd)
 
 ~/.claude/session-state/
 ├── <session-id>.json                  # active session note path (registrar)

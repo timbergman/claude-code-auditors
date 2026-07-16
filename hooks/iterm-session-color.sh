@@ -58,7 +58,7 @@
 # minutes on a pane whose amber was painted 1s before the auditor blocked). Nothing else
 # fires in that window: a queued mid-turn user message does not fire UserPromptSubmit, and
 # a blocking auditor cannot paint navy itself — it blocks ~5s in while iterm-stop-color's
-# Haiku judge is still running, so its navy would land BEFORE the amber and lose. The only
+# Sonnet judge is still running, so its navy would land BEFORE the amber and lose. The only
 # event available during a continuation is a tool call, so PostToolUse(*) is the heartbeat:
 # a tool ran => the model is alive => the pane must not claim "your move". This is the
 # state-derived reconciler the edge-driven design was missing, clocked by tool calls

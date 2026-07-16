@@ -73,6 +73,10 @@ _DEFAULT_CONFIG_TOML = """\
 # automation_repo_dir = "~/projects/claude-code-auditors"
 
 # ── Drift detector (optional) ────────────────────────────────────────────────
+# Root for relative manifest source paths and the docs-verified record — the
+# absolute path where you cloned this repo. Required to run the drift detector.
+# source_root = "~/projects/claude-code-auditors"
+
 # Path to your drift manifest JSON. Defaults to ~/.claude/drift-manifest.json.
 # drift_manifest_path = "~/.claude/drift-manifest.json"
 
@@ -82,6 +86,11 @@ _DEFAULT_CONFIG_TOML = """\
 
 # Path to your main docs file for the staleness check. Omit to disable.
 # main_readme_path = "~/projects/claude-code-auditors/README.md"
+
+# Record of which hook source was last confirmed accurate against the README.
+# Defaults to <source_root>/drift-detector/docs-verified.json. Written only by
+# `drift-detector.py --verify-docs`; the staleness check only reads it.
+# docs_verified_path = "~/projects/claude-code-auditors/drift-detector/docs-verified.json"
 """
 
 
